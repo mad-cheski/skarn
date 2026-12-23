@@ -1,0 +1,15 @@
+If:
+  PathMatch: bpf/include/.*\.h
+
+Diagnostics:
+  Suppress:
+    - "-Wunused-function"
+
+---
+
+If:
+  PathMatch: bpf/include/vmlinux\.h
+
+CompileFlags:
+  Add:
+    - -DBPF_NO_PRESERVE_ACCESS_INDEX
