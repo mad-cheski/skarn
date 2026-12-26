@@ -9,7 +9,7 @@ use super::{
     UNAVAILABLE,
     charts::{self, TrafficHistory, TrafficSample},
     flows::{FlowDetail, FlowSample, protocol_name},
-    theme,
+    format_bytes, theme,
 };
 use crate::{
     firewall::{FlowKey, TrafficStats},
@@ -218,22 +218,5 @@ fn format_age(age: Duration) -> String {
         0..60 => format!("{seconds}s ago"),
         60..3600 => format!("{}m {:02}s ago", seconds / 60, seconds % 60),
         _ => format!("{}h {:02}m ago", seconds / 3600, seconds / 60 % 60),
-    }
-}
-
-fn format_bytes(bytes: u64) -> String {
-    let mut value = bytes as f64;
-    let mut unit = "B";
-    for next in ["KiB", "MiB", "GiB", "TiB"] {
-        if value < 1024.0 {
-            break;
-        }
-        value /= 1024.0;
-        unit = next;
-    }
-    if unit == "B" {
-        format!("{bytes} B")
-    } else {
-        format!("{value:.2} {unit}")
     }
 }

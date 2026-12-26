@@ -36,7 +36,6 @@ use crate::{
 };
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
-const BYTES_PER_GIB: f64 = (1_u64 << 30) as f64;
 const UNAVAILABLE: &str = "—";
 
 pub(crate) fn run(name: &str, flow_active_secs: u64, flow_idle_secs: u64) -> Result<()> {
@@ -658,13 +657,10 @@ fn ingress_lines(stats: Option<Snapshot>, width: usize) -> [Line<'static>; 5] {
     };
     let totals = match stats {
         Some(stats) => (
-            format!("{:.6} GiB", stats.bytes as f64 / BYTES_PER_GIB),
+            format_bytes(stats.bytes),
             format!("{} packets", stats.packets),
         ),
-        None => (
-            format!("{UNAVAILABLE} GiB"),
-            format!("{UNAVAILABLE} packets"),
-        ),
+        None => (UNAVAILABLE.to_owned(), format!("{UNAVAILABLE} packets")),
     };
     let rows = [
         ("Current", rate_values(stats.map(|stats| stats.current))),
@@ -711,6 +707,23 @@ fn ingress_lines(stats: Option<Snapshot>, width: usize) -> [Line<'static>; 5] {
     ]
 }
 
+fn format_bytes(bytes: u64) -> String {
+    let mut value = bytes as f64;
+    let mut unit = "B";
+    for next in ["KiB", "MiB", "GiB", "TiB"] {
+        if value < 1024.0 {
+            break;
+        }
+        value /= 1024.0;
+        unit = next;
+    }
+    if unit == "B" {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.2} {unit}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::net::Ipv4Addr;
@@ -747,7 +760,11 @@ mod tests {
         terminal.draw(|frame| render(frame, "eth0", Duration::ZERO, &overview, &mut nav, false))?;
         let first = terminal.backend().to_string();
         assert!(first.contains("0.00 Mbps"));
-        assert!(first.contains("0.000000 GiB    0 packets"));
+        assert!(first.lines().any(|row| {
+            ["Total", " 0 B ", " 0 packets"]
+                .iter()
+                .all(|value| row.contains(value))
+        }));
 
         overview.stats = Some(Snapshot {
             packets: 13,
@@ -798,7 +815,7 @@ mod tests {
             ["Current", "8.00 Mbps", "3 pps"],
             ["Average", "4.00 Mbps", "6 pps"],
             ["Peak", "10.00 Mbps", "9 pps"],
-            ["Total", "1.000000 GiB", "13 packets"],
+            ["Total", "1.00 GiB", "13 packets"],
         ] {
             assert!(
                 second
@@ -944,9 +961,10 @@ mod tests {
             assert!(screen.contains("[A] Show inactive"));
             assert!(!screen.contains("10.0.0.99") && !screen.contains("192.0.2.99"));
             assert!(screen.lines().any(|line| {
-                [column, "FLOWS", "Mbps", "PPS", "SHARE", "STATE"]
+                [column, "Mbps", "PPS", "SHARE", "STATE"]
                     .iter()
                     .all(|field| line.contains(field))
+                    && line.contains("FLOWS") == (column != "FLOW")
             }));
             assert!(screen.lines().any(|line| {
                 [address, "42.31", "8421", "52.1%", "ACTIVE"]
@@ -982,7 +1000,7 @@ mod tests {
         let [_, current, _, _, total] = ingress_lines(None, 64);
         assert!(current.to_string().contains("— Mbps"));
         assert!(current.to_string().contains("— pps"));
-        assert!(total.to_string().contains("— GiB"));
+        assert!(total.to_string().starts_with("Total      —"));
         assert!(total.to_string().contains("— packets"));
     }
 
@@ -1291,6 +1309,44 @@ mod tests {
         }));
         for color in [theme::BANDWIDTH, theme::PACKETS, theme::GOOD] {
             assert!(row(":1002").iter().any(|cell| cell.fg == color));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn longest_flow_fits_one_row_with_its_metrics() -> Result<()> {
+        let mut feed = FlowFeed::new()?;
+        let time = Duration::from_secs(1);
+        let key = crate::firewall::FlowKey {
+            source: "255.255.255.255:65535".parse()?,
+            destination: "255.255.255.255:65535".parse()?,
+            protocol: 17,
+        };
+        let stats = crate::bpf::types::skarn_flow_stats {
+            packets: 12_345_678,
+            bytes: 1_249_998_750,
+            first_seen: 0,
+            last_seen: SECOND,
+        };
+        let now = feed.display.live.started + time;
+        let flows = feed
+            .collector
+            .sample(Some([(key, stats)].into()), 0, now, time);
+        feed.display.update(time, Some(Snapshot::default()), flows);
+
+        for (width, flow) in [
+            (80, "UDP 255.255.255.255:65535→255.255.255.255:65535 "),
+            (86, "UDP 255.255.255.255:65535 → 255.255.255.255:65535 "),
+        ] {
+            let screen = feed.screen(width, 24)?.backend().to_string();
+            assert!(
+                screen.lines().any(|line| {
+                    [flow, " 9999.99 ", " 12345678 ", "100.0%", " ACTIVE"]
+                        .iter()
+                        .all(|value| line.contains(value))
+                }),
+                "{screen}"
+            );
         }
         Ok(())
     }

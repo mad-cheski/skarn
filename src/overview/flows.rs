@@ -417,6 +417,9 @@ impl FlowList {
     }
 }
 
+/// Longest `TCP address:port→address:port`, which fits beside the metrics in 80 columns.
+const COMPACT_FLOW_WIDTH: u16 = 47;
+
 pub(super) fn render(
     frame: &mut Frame,
     area: Rect,
@@ -479,17 +482,25 @@ pub(super) fn render(
         );
         return;
     };
-    let widths = if body.width >= 68 {
-        [5, 9, 10, 6]
-    } else {
-        [5, 7, 8, 6]
-    };
+    // Every row is a single flow in the Flow group, so a count would always be 1.
+    let count_column = !matches!(group, Group::Flow);
+    let wide = if count_column { 68 } else { 86 };
+    let widths = count_column
+        .then_some(5)
+        .into_iter()
+        .chain(if body.width >= wide {
+            [9, 10, 6]
+        } else {
+            [7, 8, 6]
+        });
     let (title, minimum) = match group {
         Group::Source => ("SOURCE", 15),
         Group::Destination => ("DESTINATION", 15),
         Group::Flow => ("FLOW", 25),
     };
-    let mut label_width = body.width.saturating_sub(widths.iter().sum::<u16>() + 4);
+    let mut label_width = body
+        .width
+        .saturating_sub(widths.clone().map(|width| width + 1).sum());
     let state_column = label_width >= minimum + 9;
     if state_column {
         label_width -= 9;
@@ -501,7 +512,7 @@ pub(super) fn render(
         );
         return;
     }
-    let label_height = if matches!(group, Group::Flow) && label_width < 49 {
+    let label_height = if matches!(group, Group::Flow) && label_width < COMPACT_FLOW_WIDTH {
         2
     } else {
         1
@@ -512,15 +523,10 @@ pub(super) fn render(
     let selected = list.locate(&rows);
     list.scroll_to(selected, rows.len(), visible);
     let header = Row::new(
-        [
-            Cell::from(title),
-            right("FLOWS"),
-            right("Mbps"),
-            right("PPS"),
-            right("SHARE"),
-        ]
-        .into_iter()
-        .chain(state_column.then(|| right("STATE"))),
+        std::iter::once(Cell::from(title))
+            .chain(count_column.then(|| right("FLOWS")))
+            .chain([right("Mbps"), right("PPS"), right("SHARE")])
+            .chain(state_column.then(|| right("STATE"))),
     )
     .fg(theme::ACCENT)
     .bold();
@@ -545,20 +551,19 @@ pub(super) fn render(
                     };
                     Line::styled(row.activity.label(), style)
                 };
-                let mut label = label_text(row.label, label_height);
+                let mut label = label_text(row.label, label_height, label_width);
                 if !state_column {
                     label.lines.push(state());
                 }
                 let display = Row::new(
-                    [
-                        Cell::from(label),
-                        right(row.count.to_string()),
-                        color(right(format!("{:.2}", traffic.mbps)), theme::BANDWIDTH),
-                        color(right(format!("{:.0}", traffic.pps)), theme::PACKETS),
-                        right(format!("{share:.1}%")),
-                    ]
-                    .into_iter()
-                    .chain(state_column.then(|| Cell::from(state().right_aligned()))),
+                    std::iter::once(Cell::from(label))
+                        .chain(count_column.then(|| right(row.count.to_string())))
+                        .chain([
+                            color(right(format!("{:.2}", traffic.mbps)), theme::BANDWIDTH),
+                            color(right(format!("{:.0}", traffic.pps)), theme::PACKETS),
+                            right(format!("{share:.1}%")),
+                        ])
+                        .chain(state_column.then(|| Cell::from(state().right_aligned()))),
                 )
                 .height(height);
                 if highlighted {
@@ -594,7 +599,7 @@ pub(super) fn render(
     }
 }
 
-fn label_text(label: Label, height: u16) -> Text<'static> {
+fn label_text(label: Label, height: u16, width: u16) -> Text<'static> {
     match label {
         Label::Address(ip) => ip.to_string().into(),
         Label::Flow(FlowKey {
@@ -604,7 +609,12 @@ fn label_text(label: Label, height: u16) -> Text<'static> {
         }) => {
             let protocol = protocol_name(protocol);
             if height == 1 {
-                format!("{source} → {destination} {protocol}").into()
+                let text = format!("{protocol} {source} → {destination}");
+                if text.chars().count() > usize::from(width) {
+                    format!("{protocol} {source}→{destination}").into()
+                } else {
+                    text.into()
+                }
             } else {
                 Text::from(vec![
                     Line::from(format!("{protocol} {source}")),
@@ -849,5 +859,24 @@ mod tests {
         assert_eq!(list.offset, 1);
         list.scroll_to(None, 10, 4);
         assert_eq!(list.offset, 0);
+    }
+
+    #[test]
+    fn shows_the_longest_flow_on_one_line_in_80_columns() {
+        let short = "TCP 10.0.0.1:1001 → 192.0.2.1:443";
+        let flow = |source: &str, destination: &str| {
+            Label::Flow(FlowKey {
+                source: source.parse().unwrap(),
+                destination: destination.parse().unwrap(),
+                protocol: 6,
+            })
+        };
+        let text = |label, height| label_text(label, height, COMPACT_FLOW_WIDTH).to_string();
+        assert_eq!(text(flow("10.0.0.1:1001", "192.0.2.1:443"), 1), short);
+
+        let longest = flow("255.255.255.255:65535", "255.255.255.255:65535");
+        let compact = text(longest, 1);
+        assert_eq!(compact, "TCP 255.255.255.255:65535→255.255.255.255:65535");
+        assert_eq!(compact.chars().count(), usize::from(COMPACT_FLOW_WIDTH));
     }
 }
