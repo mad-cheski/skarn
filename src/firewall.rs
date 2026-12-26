@@ -1,19 +1,21 @@
+mod flows;
 mod rules;
 mod stats;
 
 use anyhow::Context;
 use anyhow::Result;
 use libbpf_rs::Link;
+use libbpf_rs::MapHandle;
 use libbpf_rs::OpenObject;
 use libbpf_rs::skel::{OpenSkel, SkelBuilder};
-use libbpf_rs::{MapCore, MapFlags, MapHandle};
 use nix::net::if_::if_nametoindex;
-use std::net::Ipv4Addr;
 use std::{ffi::OsStr, mem::MaybeUninit};
 
 use crate::bpf;
 
+pub(crate) use self::flows::{FlowCounters, FlowKey};
 pub(crate) use self::rules::Action;
+pub(crate) use crate::bpf::types::{ingress_stats as IngressStats, traffic_stats as TrafficStats};
 
 pub(crate) struct Firewall<'obj> {
     _link: Option<Link>,
@@ -44,7 +46,10 @@ impl<'obj> Firewall<'obj> {
 
     pub(crate) fn attach(&mut self, interface: &OsStr) -> Result<()> {
         let ifindex = if_nametoindex(interface).context("Cant get ifindex")?;
+        self.attach_at(ifindex)
+    }
 
+    pub(crate) fn attach_at(&mut self, ifindex: u32) -> Result<()> {
         let ifindex = i32::try_from(ifindex).context("Cant convert ifindex to i32")?;
 
         self._link = Some(

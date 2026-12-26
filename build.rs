@@ -9,7 +9,7 @@ fn main() {
 
     SkeletonBuilder::new()
         .source("bpf/xdp.bpf.c")
-        .clang_args(["-Ibpf/include"])
+        .clang_args(["-Ibpf/include", "-mcpu=v3"])
         .obj(out.join("xdp.bpf.o"))
         .build_and_generate(skeleton)
         .unwrap();

@@ -1,6 +1,7 @@
 -xc
 -std=gnu11
 --target=bpf
+-mcpu=v3
 -fms-extensions
 -Wno-microsoft-anon-tag
 -O2

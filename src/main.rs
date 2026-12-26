@@ -2,71 +2,69 @@ mod bpf;
 mod cli;
 mod firewall;
 mod metrics;
+mod network;
+mod overview;
 
+use std::ffi::OsStr;
 use std::mem::MaybeUninit;
+use std::net::Ipv4Addr;
 use std::sync::mpsc;
-use std::sync::mpsc::RecvTimeoutError;
-use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 
 use clap::Parser;
 use cli::Cli;
 
-use crate::cli::Commands::Run;
+use crate::cli::Commands;
 use crate::firewall::Firewall;
+use crate::metrics::Metrics;
 
 fn main() -> Result<()> {
+    match Cli::parse().command {
+        Commands::Run {
+            interface,
+            block_src,
+        } => run(&interface, block_src),
+        Commands::Overview {
+            interface,
+            flow_active_secs,
+            flow_idle_secs,
+        } => overview::run(&interface, flow_active_secs, flow_idle_secs),
+    }
+}
+
+fn run(interface: &OsStr, block_src: Vec<Ipv4Addr>) -> Result<()> {
     let (tx, rx) = mpsc::channel::<()>();
 
     ctrlc::set_handler(move || {
         let _ = tx.send(());
     })?;
 
-    let cli = Cli::parse();
-
     let mut object = MaybeUninit::uninit();
-    let firewall = match cli.command {
-        Run {
-            interface,
-            block_src,
-        } => {
-            let mut fw = Firewall::load(&mut object)?;
-            for ip in block_src {
-                fw.add_ipv4_src_rule(ip, firewall::Action::Drop)?;
-            }
-            fw.attach(&interface)?;
-            fw
-        }
-    };
+    let mut firewall = Firewall::load(&mut object)?;
+    for ip in block_src {
+        firewall.add_ipv4_src_rule(ip, firewall::Action::Drop)?;
+    }
+    firewall.attach(interface)?;
 
     println!("XDP Program attached");
 
-    let mut previus_count = firewall.packet_count()?;
-    let mut previus_time = Instant::now();
+    let traffic_counter = firewall.traffic_counter()?;
+    let metrics = Metrics::new();
+    let collector = metrics.start(
+        move || traffic_counter.read(),
+        rx,
+        |metrics| {
+            let snapshot = metrics.snapshot()?;
+            println!(
+                "Packets: {} | PPS: {:.0} | Bytes: {}",
+                snapshot.packets, snapshot.current.pps, snapshot.bytes
+            );
+            Ok(())
+        },
+    );
 
-    loop {
-        match rx.recv_timeout(Duration::from_secs(1)) {
-            Ok(()) => break,
-            Err(RecvTimeoutError::Disconnected) => {
-                anyhow::bail!("Shutdown channel disconnected");
-            }
-            Err(RecvTimeoutError::Timeout) => {
-                let current_count = firewall.packet_count()?;
-                let current_time = Instant::now();
-                let packets = current_count.saturating_sub(previus_count);
-                let elapsed = current_time.duration_since(previus_time).as_secs_f64();
-
-                let pps = packets as f64 / elapsed;
-
-                previus_count = current_count;
-                previus_time = current_time;
-
-                println!("Packets: {current_count} | PPS: {pps:.0}");
-            }
-        }
-    }
-    rx.recv()?;
-
-    Ok(())
+    collector
+        .join()
+        .map_err(|_| anyhow!("Metrics collector thread panicked"))?
 }
