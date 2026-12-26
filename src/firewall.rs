@@ -1,3 +1,4 @@
+mod capture;
 mod flows;
 mod rules;
 mod stats;
@@ -13,6 +14,7 @@ use std::{ffi::OsStr, mem::MaybeUninit};
 
 use crate::bpf;
 
+pub(crate) use self::capture::{Capture, Packet, TcpHeader};
 pub(crate) use self::flows::{FlowCounters, FlowKey};
 pub(crate) use self::rules::Action;
 pub(crate) use crate::bpf::types::{ingress_stats as IngressStats, traffic_stats as TrafficStats};

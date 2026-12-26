@@ -1,3 +1,4 @@
+mod capture;
 mod charts;
 mod flows;
 mod inspector;
@@ -24,18 +25,20 @@ use ratatui::{
     text::{Line, Span},
     widgets::Paragraph,
 };
-use tokio::runtime::{Builder, Runtime};
+use tokio::runtime::Builder;
 
+use self::capture::PacketLog;
 use self::charts::TrafficHistory;
 use self::flows::{ActivityLimits, FlowCollector, FlowList, FlowSample};
 use self::inspector::Inspector;
 use crate::{
-    firewall::{Firewall, FlowCounters, IngressStats},
+    firewall::{Capture, Firewall, FlowCounters, FlowKey, IngressStats, Packet},
     metrics::{Collector, Snapshot, TrafficRate},
     network::{NetworkInterface, XdpMode},
 };
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+const CAPTURE_INTERVAL: Duration = Duration::from_millis(250);
 const UNAVAILABLE: &str = "—";
 
 pub(crate) fn run(name: &str, flow_active_secs: u64, flow_idle_secs: u64) -> Result<()> {
@@ -65,6 +68,7 @@ pub(crate) fn run(name: &str, flow_active_secs: u64, flow_idle_secs: u64) -> Res
     let mut firewall = Firewall::load(&mut object)?;
     let counter = firewall.traffic_counter()?;
     let mut flow_reader = firewall.flow_reader()?;
+    let capture = firewall.capture()?;
     let started = Instant::now();
     firewall
         .attach_at(index)
@@ -82,6 +86,7 @@ pub(crate) fn run(name: &str, flow_active_secs: u64, flow_idle_secs: u64) -> Res
         flows: Some(Rc::default()),
         flow_activity,
         inspector: None,
+        packets: None,
     };
 
     let mut terminal = match ratatui::try_init() {
@@ -95,14 +100,14 @@ pub(crate) fn run(name: &str, flow_active_secs: u64, flow_idle_secs: u64) -> Res
     let result = run_loop(
         &mut terminal,
         name,
-        &runtime,
-        &handle,
         &shutdown,
         overview,
+        || runtime.block_on(NetworkInterface::read(&handle, name)).ok(),
         || {
             let flows = flow_reader.read().ok();
             Ok((counter.read()?, flows))
         },
+        capture,
     );
     drop(terminal);
     let restored = ratatui::try_restore().context("Failed to restore the terminal");
@@ -118,6 +123,7 @@ struct Overview {
     flows: Option<Rc<FlowSample>>,
     flow_activity: ActivityLimits,
     inspector: Option<Inspector>,
+    packets: Option<PacketLog>,
 }
 
 /// The live data and, while paused, the frozen copy on the screen.
@@ -154,7 +160,7 @@ impl Display {
         };
     }
 
-    fn reset(&mut self, flows: Option<Rc<FlowSample>>) {
+    fn reset(&mut self, flows: Option<Rc<FlowSample>>, now: Duration) {
         let paused = self.paused.as_mut().map(|(overview, _)| overview);
         for overview in std::iter::once(&mut self.live).chain(paused) {
             overview.flows = overview.stats.and(flows.clone());
@@ -162,6 +168,9 @@ impl Display {
             overview.history = TrafficHistory::default();
             if let Some(inspector) = &mut overview.inspector {
                 inspector.reset(overview.flows.as_deref());
+            }
+            if let Some(packets) = &mut overview.packets {
+                *packets = PacketLog::new(packets.flow(), now);
             }
         }
     }
@@ -186,6 +195,34 @@ impl Display {
         nav.inspector_scroll = 0;
     }
 
+    /// Opens the packets of the inspected flow. A capture is always live, so this ends a pause.
+    fn open_packets(&mut self, nav: &mut Navigation, now: Duration) {
+        self.paused = None;
+        self.live.packets = self
+            .live
+            .inspector
+            .as_ref()
+            .map(|inspector| PacketLog::new(inspector.flow(), now));
+        nav.packet_scroll = 0;
+    }
+
+    fn captured_flow(&self) -> Option<FlowKey> {
+        self.live.packets.as_ref().map(PacketLog::flow)
+    }
+
+    /// Returns whether the screen needs to be drawn again.
+    fn record_packets(&mut self, nav: &mut Navigation, packets: &[Packet], missed: u64) -> bool {
+        let Some(log) = &mut self.live.packets else {
+            return false;
+        };
+        let changed = log.record(packets, missed) && self.paused.is_none();
+        if changed && nav.packet_scroll > 0 {
+            // Keep the same packets in view while new ones arrive at the top.
+            nav.packet_scroll += packets.len();
+        }
+        changed
+    }
+
     /// Closes the innermost view. Returns false when there is nothing to close.
     fn back(&mut self, nav: &mut Navigation) -> bool {
         if nav.help {
@@ -198,9 +235,14 @@ impl Display {
         if self.live.inspector.is_none() {
             return nav.flows.close_address();
         }
-        self.live.inspector = None;
-        if let Some((overview, _)) = &mut self.paused {
-            overview.inspector = None;
+        let closes_packets = self.live.packets.is_some();
+        let paused = self.paused.as_mut().map(|(overview, _)| overview);
+        for overview in std::iter::once(&mut self.live).chain(paused) {
+            if closes_packets {
+                overview.packets = None;
+            } else {
+                overview.inspector = None;
+            }
         }
         true
     }
@@ -211,6 +253,13 @@ impl Display {
             &mut nav.help_scroll
         } else if nav.tab == Tab::Overview {
             &mut nav.overview_scroll
+        } else if overview.packets.is_some() {
+            nav.packet_scroll = if down {
+                nav.packet_scroll.saturating_add(1)
+            } else {
+                nav.packet_scroll.saturating_sub(1)
+            };
+            return;
         } else if overview.inspector.is_some() {
             &mut nav.inspector_scroll
         } else {
@@ -242,6 +291,7 @@ struct Navigation {
     flows: FlowList,
     overview_scroll: u16,
     inspector_scroll: u16,
+    packet_scroll: usize,
     help: bool,
     help_scroll: u16,
 }
@@ -254,6 +304,14 @@ impl Navigation {
         };
     }
 
+    fn inspector_open(&self, display: &Display) -> bool {
+        let overview = display.shown();
+        !self.help
+            && self.tab == Tab::Flows
+            && overview.inspector.is_some()
+            && overview.packets.is_none()
+    }
+
     fn flow_list_open(&self, display: &Display) -> bool {
         !self.help && self.tab == Tab::Flows && display.shown().inspector.is_none()
     }
@@ -262,11 +320,11 @@ impl Navigation {
 fn run_loop(
     terminal: &mut DefaultTerminal,
     name: &str,
-    runtime: &Runtime,
-    handle: &rtnetlink::Handle,
     shutdown: &AtomicBool,
     overview: Overview,
+    mut read_interface: impl FnMut() -> Option<NetworkInterface>,
     mut read_stats: impl FnMut() -> Result<(IngressStats, Option<FlowCounters>)>,
+    mut capture: Capture,
 ) -> Result<()> {
     let started = overview.started;
     let index = overview.interface.as_ref().map(|interface| interface.index);
@@ -283,7 +341,7 @@ fn run_loop(
     while !shutdown.load(Ordering::Relaxed) {
         if Instant::now() >= next_refresh {
             next_refresh = Instant::now() + REFRESH_INTERVAL;
-            display.live.interface = runtime.block_on(NetworkInterface::read(handle, name)).ok();
+            display.live.interface = read_interface();
             let (stats, flows) = match &display.live.interface {
                 Some(interface) if Some(interface.index) == index => {
                     let (stats, flows) = read_stats()?;
@@ -301,6 +359,14 @@ fn run_loop(
             redraw |= display.paused.is_none();
         }
 
+        if display.captured_flow() != capture.flow() {
+            capture.select(display.captured_flow())?;
+        }
+        if capture.flow().is_some() {
+            let (packets, missed) = capture.read()?;
+            redraw |= display.record_packets(&mut nav, &packets, missed);
+        }
+
         if redraw {
             let paused = display.paused.is_some();
             let elapsed = match display.paused {
@@ -312,7 +378,11 @@ fn run_loop(
             redraw = false;
         }
 
-        if !event::poll(next_refresh.saturating_duration_since(Instant::now()))? {
+        let mut timeout = next_refresh.saturating_duration_since(Instant::now());
+        if capture.flow().is_some() {
+            timeout = timeout.min(CAPTURE_INTERVAL);
+        }
+        if !event::poll(timeout)? {
             continue;
         }
 
@@ -342,13 +412,11 @@ fn run_loop(
                     let (baseline, flows) = read_stats()?;
                     let now = Instant::now();
                     collector.reset(baseline, now);
-                    let flows = flow_collector.reset(
-                        flows,
-                        baseline.total.packets,
-                        now,
-                        flows::monotonic_now()?,
-                    );
-                    display.reset(flows);
+                    let monotonic_now = flows::monotonic_now()?;
+                    let flows =
+                        flow_collector.reset(flows, baseline.total.packets, now, monotonic_now);
+                    display.reset(flows, monotonic_now);
+                    capture.select(display.captured_flow())?;
                     next_refresh = now + REFRESH_INTERVAL;
                     redraw = true;
                 }
@@ -377,6 +445,14 @@ fn run_loop(
                             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
                 {
                     nav.flows.toggle_inactive();
+                    redraw = true;
+                }
+                KeyCode::Char('c' | 'C')
+                    if nav.inspector_open(&display)
+                        && key.kind == KeyEventKind::Press
+                        && !key.modifiers.contains(KeyModifiers::ALT) =>
+                {
+                    display.open_packets(&mut nav, flows::monotonic_now()?);
                     redraw = true;
                 }
                 KeyCode::Enter
@@ -424,6 +500,8 @@ fn render(
         fields.push(Line::default());
         fields.extend(protocols::lines(overview.stats, width));
         Some(fields)
+    } else if overview.packets.is_some() {
+        None
     } else {
         overview
             .inspector
@@ -459,7 +537,10 @@ fn render(
     frame.render_widget(Paragraph::new(footer), shortcuts);
 
     let Some(mut fields) = fields else {
-        flows::render(frame, body, overview.flows.as_deref(), &mut nav.flows);
+        match &overview.packets {
+            Some(packets) => packets.render(frame, body, &mut nav.packet_scroll),
+            None => flows::render(frame, body, overview.flows.as_deref(), &mut nav.flows),
+        }
         return;
     };
 
@@ -519,6 +600,7 @@ fn help_lines() -> Vec<Line<'static>> {
         key("[G] Change the grouping in Flows"),
         key("[A] Show or hide inactive flows"),
         key("[Enter] Select, then open an address or flow"),
+        key("[C] Capture packet headers of the open flow"),
         key("[Esc] Go back, or quit from a tab"),
         key("[?] or [Esc] Close help"),
         key("[↑] [↓] Select a flow or scroll"),
@@ -753,6 +835,7 @@ mod tests {
             flows: Some(Rc::default()),
             flow_activity: ActivityLimits::new(5, 30)?,
             inspector: None,
+            packets: None,
         };
         let mut terminal = Terminal::new(TestBackend::new(64, 14))?;
         let mut nav = Navigation::default();
@@ -930,6 +1013,7 @@ mod tests {
             flows,
             flow_activity,
             inspector: None,
+            packets: None,
         };
         let mut terminal = Terminal::new(TestBackend::new(80, 16))?;
         let mut nav = Navigation::default();
@@ -1032,6 +1116,7 @@ mod tests {
                         flows: None,
                         flow_activity,
                         inspector: None,
+                        packets: None,
                     },
                     paused: None,
                 },
@@ -1227,7 +1312,7 @@ mod tests {
             feed.display.live.started + time,
             time,
         );
-        feed.display.reset(flows);
+        feed.display.reset(flows, time);
         for _ in 0..2 {
             let screen = feed.text()?;
             assert!(screen.contains("Packets      4000"));
@@ -1348,6 +1433,113 @@ mod tests {
                 "{screen}"
             );
         }
+        Ok(())
+    }
+
+    fn packet(milliseconds: u64, flags: Option<u8>, payload: u16) -> Packet {
+        Packet {
+            timestamp: Duration::from_millis(milliseconds),
+            length: 54 + u32::from(payload),
+            payload,
+            ttl: 63,
+            identification: 7,
+            dont_fragment: true,
+            tcp: flags.map(|flags| crate::firewall::TcpHeader {
+                sequence: 4_000_000_000,
+                acknowledgment: 3_000_000_000,
+                flags,
+                window: 64_240,
+            }),
+        }
+    }
+
+    /// Opens the packets of flow 1001 at second 2.
+    fn packet_feed() -> Result<FlowFeed> {
+        let mut feed = FlowFeed::new()?;
+        feed.sample(1, &[(1001, 1, 1000)]);
+        feed.display.enter(&mut feed.nav);
+        feed.display.enter(&mut feed.nav);
+        assert!(feed.display.captured_flow().is_none());
+        assert!(feed.text()?.contains("[C] Capture packets"));
+        feed.display.toggle_pause(Duration::from_secs(1));
+        feed.display
+            .open_packets(&mut feed.nav, Duration::from_secs(2));
+        assert_eq!(feed.display.captured_flow().unwrap().source.port(), 1001);
+        assert!(feed.text()?.contains("Waiting for packets"));
+        Ok(feed)
+    }
+
+    #[test]
+    fn lists_captured_headers_with_the_newest_first() -> Result<()> {
+        let mut feed = packet_feed()?;
+        let packets = [packet(2001, Some(0x02), 0), packet(2500, Some(0x18), 900)];
+        assert!(feed.display.record_packets(&mut feed.nav, &packets, 12));
+        assert!(!feed.display.record_packets(&mut feed.nav, &[], 12));
+        let screen = feed.text()?;
+        assert!(screen.contains("PACKETS  TCP 10.0.0.1:1001 → 192.0.2.1:443"));
+        assert!(screen.contains("Captured 2  Missed 12"));
+        let rows: Vec<_> = screen
+            .lines()
+            .filter(|line| line.contains("64240"))
+            .collect();
+        for (row, values) in rows.iter().zip([
+            ["0.500000s", " 954 ", "PSH ACK", " 900 "],
+            ["0.001000s", " 54 ", "SYN ", " 0 "],
+        ]) {
+            for value in values.iter().chain(&[" 63 ", "4000000000", "3000000000"]) {
+                assert!(row.contains(value), "{value} missing in {row}");
+            }
+        }
+        assert_eq!(rows.len(), 2);
+
+        // A narrow terminal drops whole columns instead of cutting values.
+        let narrow = feed.screen(40, 24)?.backend().to_string();
+        assert!(narrow.contains("0.500000s") && narrow.contains("PSH ACK"));
+        assert!(narrow.contains("DATA") && !narrow.contains("40000"));
+        Ok(())
+    }
+
+    #[test]
+    fn packet_view_keeps_its_place_and_honors_pause_reset_and_escape() -> Result<()> {
+        let mut feed = packet_feed()?;
+        let batch = |range: std::ops::Range<u16>| -> Vec<_> {
+            range.map(|id| packet(2000, Some(0x10), id)).collect()
+        };
+        feed.display
+            .record_packets(&mut feed.nav, &batch(100..1200), 0);
+        let screen = feed.text()?;
+        assert!(screen.contains("Captured 1100  Showing the last 1000"));
+        let first = |screen: &str| {
+            let row = screen.lines().find(|line| line.contains("64240")).unwrap();
+            row.split_whitespace().nth(4).unwrap().to_owned()
+        };
+        assert_eq!(first(&screen), "1199");
+        feed.display.arrow(&mut feed.nav, true);
+        assert_eq!(first(&feed.text()?), "1198");
+        feed.display
+            .record_packets(&mut feed.nav, &batch(1200..1210), 0);
+        assert_eq!(first(&feed.text()?), "1198");
+
+        feed.display.toggle_pause(Duration::from_secs(3));
+        assert!(
+            !feed
+                .display
+                .record_packets(&mut feed.nav, &batch(1300..1301), 0)
+        );
+        assert!(feed.text()?.contains("Captured 1110"));
+        feed.display.toggle_pause(Duration::from_secs(3));
+        assert!(feed.text()?.contains("Captured 1111"));
+
+        feed.display.toggle_pause(Duration::from_secs(3));
+        feed.display.reset(None, Duration::from_secs(4));
+        assert!(feed.text()?.contains("Captured 0"));
+        assert!(feed.display.captured_flow().is_some());
+
+        assert!(feed.display.back(&mut feed.nav));
+        assert!(feed.display.captured_flow().is_none());
+        assert!(feed.text()?.contains("[C] Capture packets"));
+        assert!(feed.display.back(&mut feed.nav));
+        assert!(feed.nav.flow_list_open(&feed.display));
         Ok(())
     }
 }

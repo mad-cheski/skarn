@@ -38,6 +38,10 @@ pub(super) struct Inspector {
 }
 
 impl Inspector {
+    pub(super) fn flow(&self) -> FlowKey {
+        self.flow.key
+    }
+
     pub(super) fn open(sample: &FlowSample, key: FlowKey) -> Option<Self> {
         let flow = sample.detail(key)?;
         Some(Self {
@@ -97,25 +101,27 @@ impl Inspector {
         let state_span = state.fg(state_color).bold();
         let protocol = protocol_name(key.protocol);
         let title = format!("{protocol} {} → {}", key.source, key.destination);
-        let back = "[Esc] Back";
-        let mut lines = if 10 + title.chars().count() + state.len() + back.len() <= width {
+        let mut lines = if 8 + title.chars().count() + state.len() <= width {
             vec![Line::from(vec![
                 theme::section("FLOW  "),
                 title.bold(),
                 "  ".into(),
                 state_span,
-                "  ".into(),
             ])]
         } else {
             vec![
-                Line::from(vec![theme::section("FLOW  "), state_span, "  ".into()]),
+                Line::from(vec![theme::section("FLOW  "), state_span]),
                 Line::from(format!("{protocol} {}", key.source)).bold(),
                 Line::from(format!("→ {}", key.destination)).bold(),
             ]
         };
-        lines[0]
-            .spans
-            .extend(theme::shortcuts(back, Style::new().dim()));
+        lines.insert(
+            0,
+            Line::from(theme::shortcuts(
+                "[Esc] Back  [C] Capture packets",
+                Style::new().dim(),
+            )),
+        );
         match self.status {
             Status::Tracked => {}
             Status::Evicted => {

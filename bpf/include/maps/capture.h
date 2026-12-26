@@ -1,0 +1,40 @@
+#pragma once
+
+#include "vmlinux.h"
+#include <bpf/bpf_helpers.h>
+
+#include "flow.h"
+
+// The longest Ethernet, IPv4 and TCP headers: 14 + 60 + 60 bytes.
+#define CAPTURE_BYTES 134
+
+struct capture_state {
+  struct flow_key_v4 flow;
+  __u64 active;
+  // Packets of the flow that did not fit in the ring buffer.
+  __u64 missed;
+};
+
+struct captured_packet {
+  __u64 timestamp;
+  __u32 length;
+  __u32 captured;
+  __u8 data[CAPTURE_BYTES];
+  __u8 padding[2];
+};
+
+_Static_assert(sizeof(struct capture_state) == 32, "Invalid capture state size");
+_Static_assert(sizeof(struct captured_packet) == 152,
+               "Invalid captured packet size");
+
+struct {
+  __uint(type, BPF_MAP_TYPE_ARRAY);
+  __uint(max_entries, 1);
+  __type(key, __u32);
+  __type(value, struct capture_state);
+} capture_state SEC(".maps");
+
+struct {
+  __uint(type, BPF_MAP_TYPE_RINGBUF);
+  __uint(max_entries, 1 << 20);
+} capture_ring SEC(".maps");

@@ -2,6 +2,7 @@
 #include <bpf/bpf_endian.h>
 #include <bpf/bpf_helpers.h>
 
+#include "capture.h"
 #include "common.h"
 
 #include "parser/ethernet.h"
@@ -40,8 +41,10 @@ int xdp_ingress(struct xdp_md *ctx) {
   stats_record_protocol(stats, iph->protocol, packet_bytes);
 
   struct flow_key_v4 key = {0};
-  if (parse_flow_key_v4(iph, data_end, &key))
+  if (parse_flow_key_v4(iph, data_end, &key)) {
     flow_record_packet(&key, packet_bytes);
+    capture_packet(ctx, &key, packet_bytes);
+  }
 
   enum skarn_action action = evaluate_ipv4_src(iph->saddr);
   return action == SKARN_DROP ? XDP_DROP : XDP_PASS;
