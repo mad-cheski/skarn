@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use crate::firewall::{CAPTURE_BYTES, FlowKey, Packet, protocol_name};
+use crate::monitor::{CAPTURE_BYTES, FlowKey, Packet, protocol_name};
 
 /// Identifies a pcap file with nanosecond timestamps.
 const NANOSECOND_MAGIC: u32 = 0xa1b2_3c4d;
@@ -116,7 +116,7 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     use super::*;
-    use crate::firewall::sample_packet;
+    use crate::monitor::sample_packet;
 
     #[test]
     fn writes_headers_with_the_original_length_and_wall_clock_time() {

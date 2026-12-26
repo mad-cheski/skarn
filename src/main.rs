@@ -2,6 +2,7 @@ mod bpf;
 mod cli;
 mod firewall;
 mod metrics;
+mod monitor;
 mod network;
 mod overview;
 mod pcap;

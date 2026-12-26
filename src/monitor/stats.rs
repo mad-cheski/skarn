@@ -1,12 +1,17 @@
-use super::{Firewall, IngressStats, TrafficStats};
+use super::{IngressStats, TrafficStats};
 use anyhow::{Context, Result, bail};
-use libbpf_rs::{MapCore, MapFlags, MapHandle};
+use libbpf_rs::{MapCore, MapFlags, MapHandle, MapMut};
 
 pub(crate) struct TrafficCounter {
     map: MapHandle,
 }
 
 impl TrafficCounter {
+    pub(crate) fn new(map: &MapMut) -> Result<Self> {
+        let map = MapHandle::try_from(map).context("Failed to duplicate traffic stats map")?;
+        Ok(Self { map })
+    }
+
     pub(crate) fn read(&self) -> Result<IngressStats> {
         let key: u32 = 0;
         let key_bytes = key.to_ne_bytes();
@@ -17,14 +22,6 @@ impl TrafficCounter {
             .context("Traffic stats not found")?;
 
         sum_per_cpu(&values)
-    }
-}
-
-impl Firewall<'_> {
-    pub(crate) fn traffic_counter(&self) -> Result<TrafficCounter> {
-        let map = MapHandle::try_from(&self.packet_count)
-            .context("Failed to duplicate traffic stats map")?;
-        Ok(TrafficCounter { map })
     }
 }
 

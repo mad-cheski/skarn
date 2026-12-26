@@ -9,7 +9,7 @@ use ratatui::{
 };
 
 use super::theme;
-use crate::firewall::{FlowKey, Network, Packet, TcpHeader, protocol_name};
+use crate::monitor::{FlowKey, Network, Packet, TcpHeader, protocol_name};
 
 /// Packets kept for scrolling. Older ones are only counted.
 const HISTORY: usize = 1000;

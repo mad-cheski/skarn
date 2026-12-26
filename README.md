@@ -38,7 +38,7 @@ From the project root, build the application with Cargo.
 cargo build --release
 ```
 
-The build script compiles the eBPF program and generates the Rust skeleton using `libbpf-cargo`.
+The build script compiles the eBPF programs and generates their Rust skeletons using `libbpf-cargo`.
 
 ### Monitor an interface
 
@@ -78,7 +78,7 @@ Skarn combines a lightweight kernel datapath written in C with a userspace appli
 
 ```mermaid
 flowchart TD
-    NIC[Network interface] --> XDP[XDP ingress program]
+    NIC[Network interface] --> XDP[Default XDP program]
     XDP --> Parser[Packet parsing]
     Parser --> Global[Global and protocol counters]
     Parser --> Flows[IPv4 and IPv6 flow tracking]
@@ -98,6 +98,13 @@ flowchart TD
 | Rust / libbpf-rs  | Load and manage eBPF programs and read maps           |
 | Metrics collector | Calculate traffic rates and aggregate flow statistics |
 | Terminal UI       | Present live metrics and interactive views            |
+
+Each eBPF program serves one use, so a command loads only the code and maps it needs.
+
+| Program             | Used by          | Purpose                                                           |
+| ------------------- | ---------------- | ----------------------------------------------------------------- |
+| `default_xdp.bpf.c` | `skarn overview` | Counters, flow tracking, and header capture. Never drops packets. |
+| `filter_xdp.bpf.c`  | `skarn run`      | Packet totals and IPv4 source rules.                              |
 
 Global and protocol counters use per-CPU storage to reduce contention. Flow records use one bounded `BPF_MAP_TYPE_LRU_HASH` for IPv4 and another for IPv6, each with a capacity of 65,536 entries, so traffic of one version does not evict flows of the other. Each record contains packet and byte counters along with first-seen and last-seen timestamps.
 

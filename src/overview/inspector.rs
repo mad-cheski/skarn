@@ -12,8 +12,8 @@ use super::{
     format_bytes, theme,
 };
 use crate::{
-    firewall::{FlowKey, TrafficStats, protocol_name},
     metrics::{TrafficRate, calculate_rate},
+    monitor::{FlowKey, TrafficStats, protocol_name},
 };
 
 const TWO_COLUMN_WIDTH: usize = 62;

@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::firewall::IngressStats;
+use crate::monitor::IngressStats;
 
 pub(crate) use self::collector::{Collector, calculate_rate, counter_delta, packet_share};
 

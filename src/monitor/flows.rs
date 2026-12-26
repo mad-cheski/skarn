@@ -6,10 +6,9 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use libbpf_rs::{MapCore, MapHandle, libbpf_sys};
+use libbpf_rs::{MapCore, MapHandle, MapMut, libbpf_sys};
 use nix::errno::Errno;
 
-use super::Firewall;
 use crate::bpf::types::{flow_key_v4, flow_key_v6, skarn_flow_stats};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -57,18 +56,15 @@ pub(crate) struct FlowReader {
     v6: MapReader<flow_key_v6>,
 }
 
-impl Firewall<'_> {
-    pub(crate) fn flow_reader(&self) -> Result<FlowReader> {
-        let maps = &self.skel.maps;
+impl FlowReader {
+    pub(super) fn new(v4: &MapMut, v6: &MapMut) -> Result<Self> {
         let duplicate = "Failed to duplicate a flow map";
-        Ok(FlowReader {
-            v4: MapReader::new(MapHandle::try_from(&maps.flow_stats_v4).context(duplicate)?),
-            v6: MapReader::new(MapHandle::try_from(&maps.flow_stats_v6).context(duplicate)?),
+        Ok(Self {
+            v4: MapReader::new(MapHandle::try_from(v4).context(duplicate)?),
+            v6: MapReader::new(MapHandle::try_from(v6).context(duplicate)?),
         })
     }
-}
 
-impl FlowReader {
     pub(crate) fn read(&mut self) -> Result<FlowCounters> {
         let mut flows = FlowCounters::new();
         self.v4

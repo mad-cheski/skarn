@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use super::{ProtocolRate, ProtocolRates, Snapshot, TrafficRate};
-use crate::firewall::{IngressStats, TrafficStats};
+use crate::monitor::{IngressStats, TrafficStats};
 
 pub(crate) struct Collector {
     initial: TrafficStats,

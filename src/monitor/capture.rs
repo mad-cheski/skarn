@@ -6,9 +6,9 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use libbpf_rs::{MapCore, MapFlags, MapHandle, RingBuffer, RingBufferBuilder};
+use libbpf_rs::{MapCore, MapFlags, MapHandle, MapMut, RingBuffer, RingBufferBuilder};
 
-use super::{Firewall, FlowKey};
+use super::FlowKey;
 
 // Layout of `struct capture_state`.
 const V6_KEY_OFFSET: usize = 16;
@@ -80,15 +80,15 @@ struct Received {
     unreadable: u64,
 }
 
-impl Firewall<'_> {
-    pub(crate) fn capture(&self) -> Result<Capture> {
-        let state = MapHandle::try_from(&self.skel.maps.capture_state)
-            .context("Failed to duplicate the capture state map")?;
+impl Capture {
+    pub(super) fn new(state: &MapMut, ring: &MapMut) -> Result<Self> {
+        let state =
+            MapHandle::try_from(state).context("Failed to duplicate the capture state map")?;
         let received = Rc::new(RefCell::new(Received::default()));
         let sink = Rc::clone(&received);
         let mut builder = RingBufferBuilder::new();
         builder
-            .add(&self.skel.maps.capture_ring, move |record| {
+            .add(ring, move |record| {
                 let mut received = sink.borrow_mut();
                 match parse_record(record) {
                     Some(packet) => received.packets.push(packet),
@@ -97,7 +97,7 @@ impl Firewall<'_> {
                 0
             })
             .context("Failed to read the capture ring buffer")?;
-        Ok(Capture {
+        Ok(Self {
             state,
             ring: builder
                 .build()
@@ -107,9 +107,7 @@ impl Firewall<'_> {
             unreadable: 0,
         })
     }
-}
 
-impl Capture {
     pub(crate) fn flow(&self) -> Option<FlowKey> {
         self.flow
     }
@@ -361,6 +359,7 @@ mod tests {
     use libbpf_rs::ProgramInput;
 
     use super::*;
+    use crate::monitor::Monitor;
 
     fn flow(source_port: u16, protocol: u8) -> FlowKey {
         FlowKey {
@@ -529,15 +528,15 @@ mod tests {
     #[ignore = "requires root to load the BPF program"]
     fn kernel_captures_only_the_selected_flow() -> Result<()> {
         let mut object = MaybeUninit::uninit();
-        let firewall = Firewall::load(&mut object)?;
-        let mut capture = firewall.capture()?;
+        let monitor = Monitor::load(&mut object)?;
+        let mut capture = monitor.capture()?;
         let send_frame = |frame: Vec<u8>, repeat| {
             let input = ProgramInput {
                 data_in: Some(&frame),
                 repeat,
                 ..ProgramInput::default()
             };
-            firewall.skel.progs.xdp_ingress.test_run(input).map(|_| ())
+            monitor.skel.progs.default_xdp.test_run(input).map(|_| ())
         };
         let send = |flow, payload, repeat| send_frame(frame(flow, payload), repeat);
         let selected = flow(1001, 6);
@@ -589,15 +588,15 @@ mod tests {
     #[ignore = "requires root to load the BPF program"]
     fn kernel_tracks_and_captures_ipv6_flows() -> Result<()> {
         let mut object = MaybeUninit::uninit();
-        let firewall = Firewall::load(&mut object)?;
-        let mut capture = firewall.capture()?;
-        let mut reader = firewall.flow_reader()?;
+        let monitor = Monitor::load(&mut object)?;
+        let mut capture = monitor.capture()?;
+        let mut reader = monitor.flow_reader()?;
         let send = |frame: &[u8]| {
             let input = ProgramInput {
                 data_in: Some(frame),
                 ..ProgramInput::default()
             };
-            firewall.skel.progs.xdp_ingress.test_run(input).map(|_| ())
+            monitor.skel.progs.default_xdp.test_run(input).map(|_| ())
         };
 
         let (v4, tcp, udp) = (flow(1001, 6), flow_v6(1001, 6), flow_v6(1001, 17));

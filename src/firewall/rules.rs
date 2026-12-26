@@ -18,7 +18,9 @@ impl Firewall<'_> {
         let key = ip.octets();
         let action_bytes = [action as u8];
 
-        self.ipv4_src_rules
+        self.skel
+            .maps
+            .ipv4_src_rules
             .update(&key, &action_bytes, MapFlags::ANY)?;
 
         Ok(())
@@ -28,7 +30,7 @@ impl Firewall<'_> {
     pub(crate) fn remove_ipv4_src_rule(&self, ip: Ipv4Addr) -> Result<()> {
         let key = ip.octets();
 
-        self.ipv4_src_rules.delete(&key)?;
+        self.skel.maps.ipv4_src_rules.delete(&key)?;
         Ok(())
     }
 }
@@ -56,7 +58,7 @@ mod tests {
         frame[30..34].copy_from_slice(&[192, 0, 2, 1]);
         frame[38..40].copy_from_slice(&8u16.to_be_bytes());
 
-        let output = firewall.skel.progs.xdp_ingress.test_run(ProgramInput {
+        let output = firewall.skel.progs.filter_xdp.test_run(ProgramInput {
             data_in: Some(&frame),
             ..ProgramInput::default()
         })?;

@@ -33,8 +33,8 @@ use self::charts::TrafficHistory;
 use self::flows::{ActivityLimits, FlowCollector, FlowList, FlowSample};
 use self::inspector::Inspector;
 use crate::{
-    firewall::{Capture, Firewall, FlowCounters, FlowKey, IngressStats, Packet},
     metrics::{Collector, Snapshot, TrafficRate},
+    monitor::{Capture, FlowCounters, FlowKey, IngressStats, Monitor, Packet},
     network::{NetworkInterface, XdpMode},
     pcap,
 };
@@ -67,12 +67,12 @@ pub(crate) fn run(name: &str, flow_active_secs: u64, flow_idle_secs: u64) -> Res
     ctrlc::set_handler(move || signal.store(true, Ordering::Relaxed))?;
 
     let mut object = MaybeUninit::uninit();
-    let mut firewall = Firewall::load(&mut object)?;
-    let counter = firewall.traffic_counter()?;
-    let mut flow_reader = firewall.flow_reader()?;
-    let capture = firewall.capture()?;
+    let mut monitor = Monitor::load(&mut object)?;
+    let counter = monitor.traffic_counter()?;
+    let mut flow_reader = monitor.flow_reader()?;
+    let capture = monitor.capture()?;
     let started = Instant::now();
-    firewall
+    monitor
         .attach_at(index)
         .with_context(|| format!("Failed to attach the overview XDP program to {name}"))?;
     let interface = runtime.block_on(NetworkInterface::read(&handle, name))?;
@@ -1016,7 +1016,7 @@ mod tests {
             Some(
                 [
                     (
-                        crate::firewall::FlowKey {
+                        crate::monitor::FlowKey {
                             source: "10.0.0.250:40000".parse()?,
                             destination: "192.0.2.1:443".parse()?,
                             protocol: 6,
@@ -1029,7 +1029,7 @@ mod tests {
                         },
                     ),
                     (
-                        crate::firewall::FlowKey {
+                        crate::monitor::FlowKey {
                             source: "10.0.0.99:41000".parse()?,
                             destination: "192.0.2.99:443".parse()?,
                             protocol: 17,
@@ -1172,7 +1172,7 @@ mod tests {
                 .iter()
                 .map(|&(port, first_seen, packets)| {
                     (
-                        crate::firewall::FlowKey {
+                        crate::monitor::FlowKey {
                             source: ([10, 0, 0, 1], port).into(),
                             destination: ([192, 0, 2, 1], 443).into(),
                             protocol: 6,
@@ -1373,7 +1373,7 @@ mod tests {
         feed.nav.flows.next_group();
         let time = Duration::from_secs(1);
         let mut counters = FlowFeed::counters(1, &[(1001, 1, 30), (1002, 1, 20)]);
-        let other = crate::firewall::FlowKey {
+        let other = crate::monitor::FlowKey {
             source: "10.0.0.2:5000".parse()?,
             destination: "192.0.2.1:443".parse()?,
             protocol: 17,
@@ -1445,7 +1445,7 @@ mod tests {
     fn longest_flow_fits_one_row_with_its_metrics() -> Result<()> {
         let mut feed = FlowFeed::new()?;
         let time = Duration::from_secs(1);
-        let key = crate::firewall::FlowKey {
+        let key = crate::monitor::FlowKey {
             source: "255.255.255.255:65535".parse()?,
             destination: "255.255.255.255:65535".parse()?,
             protocol: 17,
@@ -1481,7 +1481,7 @@ mod tests {
 
     fn packet(milliseconds: u64, flags: u8, payload: u16) -> Packet {
         let mut packet =
-            crate::firewall::sample_packet(Duration::from_millis(milliseconds), payload);
+            crate::monitor::sample_packet(Duration::from_millis(milliseconds), payload);
         packet.tcp.as_mut().unwrap().flags = flags;
         packet
     }

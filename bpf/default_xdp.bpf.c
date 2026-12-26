@@ -1,3 +1,6 @@
+// Used by `skarn overview`: counts traffic, tracks flows and captures headers.
+// It only observes, so every packet passes.
+
 #include "vmlinux.h"
 #include <bpf/bpf_endian.h>
 #include <bpf/bpf_helpers.h>
@@ -8,12 +11,11 @@
 #include "parser/ethernet.h"
 #include "parser/ipv4.h"
 #include "parser/ipv6.h"
-#include "rules/ipv4.h"
 #include "stats/flow_count.h"
 #include "stats/packet_count.h"
 
 SEC("xdp")
-int xdp_ingress(struct xdp_md *ctx) {
+int default_xdp(struct xdp_md *ctx) {
   void *data = (void *)(long)ctx->data;
   void *data_end = (void *)(long)ctx->data_end;
 
@@ -56,8 +58,7 @@ int xdp_ingress(struct xdp_md *ctx) {
     capture_packet_v4(ctx, &key, packet_bytes);
   }
 
-  enum skarn_action action = evaluate_ipv4_src(iph->saddr);
-  return action == SKARN_DROP ? XDP_DROP : XDP_PASS;
+  return XDP_PASS;
 }
 
 char LICENSE[] SEC("license") = "GPL";

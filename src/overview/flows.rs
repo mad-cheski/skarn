@@ -21,8 +21,8 @@ use ratatui::{
 use super::theme;
 use crate::{
     bpf::types::skarn_flow_stats,
-    firewall::{FlowCounters, FlowKey, TrafficStats, protocol_name},
     metrics::{TrafficRate, calculate_rate, counter_delta, packet_share},
+    monitor::{FlowCounters, FlowKey, TrafficStats, protocol_name},
 };
 
 #[derive(Clone, Copy, Default)]
