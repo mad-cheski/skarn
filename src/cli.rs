@@ -2,7 +2,11 @@ use clap::{Parser, Subcommand};
 use std::{ffi::OsString, net::Ipv4Addr};
 
 #[derive(Parser, Debug)]
-#[command(name = "skarn", version, about = "XDP-based firewall")]
+#[command(
+    name = "skarn",
+    version,
+    about = "Real-time network traffic analysis powered by eBPF and XDP"
+)]
 pub(crate) struct Cli {
     #[command(subcommand)]
     pub(crate) command: Commands,
