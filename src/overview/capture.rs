@@ -8,8 +8,8 @@ use ratatui::{
     widgets::{Cell, Paragraph, Row, Table},
 };
 
-use super::{flows::protocol_name, theme};
-use crate::firewall::{FlowKey, Packet, TcpHeader};
+use super::theme;
+use crate::firewall::{FlowKey, Packet, TcpHeader, protocol_name};
 
 /// Packets kept for scrolling. Older ones are only counted.
 const HISTORY: usize = 1000;
@@ -34,6 +34,8 @@ pub(super) struct PacketLog {
     packets: VecDeque<Packet>,
     total: u64,
     missed: u64,
+    /// Result of the last export, and whether it worked.
+    notice: Option<(String, bool)>,
 }
 
 struct Column {
@@ -136,11 +138,29 @@ impl PacketLog {
             packets: VecDeque::new(),
             total: 0,
             missed: 0,
+            notice: None,
         }
     }
 
     pub(super) fn flow(&self) -> FlowKey {
         self.flow
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.packets.is_empty()
+    }
+
+    /// The packets in the list, oldest first.
+    pub(super) fn packets(&self) -> impl Iterator<Item = &Packet> {
+        self.packets.iter().rev()
+    }
+
+    pub(super) fn packet_count(&self) -> usize {
+        self.packets.len()
+    }
+
+    pub(super) fn set_notice(&mut self, text: String, success: bool) {
+        self.notice = Some((text, success));
     }
 
     /// Adds packets, oldest first. Returns whether the view changed.
@@ -163,7 +183,7 @@ impl PacketLog {
         } = self.flow;
         let protocol = protocol_name(protocol);
         let mut heading = vec![Line::from(theme::shortcuts(
-            "[Esc] Stop capture and go back",
+            "[Esc] Stop capture and go back  [S] Save headers to a file",
             Style::new().dim(),
         ))];
         let title = format!("{protocol} {source} → {destination}");
@@ -192,6 +212,10 @@ impl PacketLog {
             status.push_span(format!("  Showing the last {HISTORY}").dim());
         }
         heading.push(status);
+        if let Some((text, success)) = &self.notice {
+            let color = if *success { theme::GOOD } else { theme::BAD };
+            heading.push(Line::from(text.clone().fg(color)));
+        }
 
         let [top, table] =
             Layout::vertical([Constraint::Length(heading.len() as u16), Constraint::Min(0)])

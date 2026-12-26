@@ -32,6 +32,14 @@ impl From<flow_key_v4> for FlowKey {
     }
 }
 
+pub(crate) fn protocol_name(protocol: u8) -> &'static str {
+    match protocol {
+        6 => "TCP",
+        17 => "UDP",
+        _ => "IP",
+    }
+}
+
 pub(crate) type FlowCounters = HashMap<FlowKey, skarn_flow_stats>;
 
 pub(crate) struct FlowReader {

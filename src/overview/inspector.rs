@@ -8,11 +8,11 @@ use ratatui::{
 use super::{
     UNAVAILABLE,
     charts::{self, TrafficHistory, TrafficSample},
-    flows::{FlowDetail, FlowSample, protocol_name},
+    flows::{FlowDetail, FlowSample},
     format_bytes, theme,
 };
 use crate::{
-    firewall::{FlowKey, TrafficStats},
+    firewall::{FlowKey, TrafficStats, protocol_name},
     metrics::{TrafficRate, calculate_rate},
 };
 

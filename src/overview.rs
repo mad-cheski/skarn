@@ -8,12 +8,13 @@ mod theme;
 use std::{
     io::{IsTerminal, stdin, stdout},
     mem::MaybeUninit,
+    path::Path,
     rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -35,6 +36,7 @@ use crate::{
     firewall::{Capture, Firewall, FlowCounters, FlowKey, IngressStats, Packet},
     metrics::{Collector, Snapshot, TrafficRate},
     network::{NetworkInterface, XdpMode},
+    pcap,
 };
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
@@ -223,6 +225,30 @@ impl Display {
         changed
     }
 
+    /// Saves the packets on the screen. A failure is shown there and does not end the session.
+    fn save_packets(&mut self, directory: &Path, clock_offset: Duration) {
+        let Some(log) = &self.shown().packets else {
+            return;
+        };
+        let (text, success) = if log.is_empty() {
+            ("No packets to save yet".to_owned(), false)
+        } else {
+            match pcap::save(directory, log.flow(), log.packets(), clock_offset) {
+                Ok(name) => (
+                    format!("Saved {name} ({} packets)", log.packet_count()),
+                    true,
+                ),
+                Err(error) => (format!("Failed to save the packets: {error}"), false),
+            }
+        };
+        let paused = self.paused.as_mut().map(|(overview, _)| overview);
+        for overview in std::iter::once(&mut self.live).chain(paused) {
+            if let Some(log) = &mut overview.packets {
+                log.set_notice(text.clone(), success);
+            }
+        }
+    }
+
     /// Closes the innermost view. Returns false when there is nothing to close.
     fn back(&mut self, nav: &mut Navigation) -> bool {
         if nav.help {
@@ -302,6 +328,10 @@ impl Navigation {
             Tab::Overview => Tab::Flows,
             Tab::Flows => Tab::Overview,
         };
+    }
+
+    fn packets_open(&self, display: &Display) -> bool {
+        !self.help && self.tab == Tab::Flows && display.shown().packets.is_some()
     }
 
     fn inspector_open(&self, display: &Display) -> bool {
@@ -455,6 +485,18 @@ fn run_loop(
                     display.open_packets(&mut nav, flows::monotonic_now()?);
                     redraw = true;
                 }
+                KeyCode::Char('s' | 'S')
+                    if nav.packets_open(&display)
+                        && key.kind == KeyEventKind::Press
+                        && !key
+                            .modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    let wall_clock = SystemTime::now().duration_since(UNIX_EPOCH)?;
+                    let clock_offset = wall_clock.saturating_sub(flows::monotonic_now()?);
+                    display.save_packets(Path::new("."), clock_offset);
+                    redraw = true;
+                }
                 KeyCode::Enter
                     if nav.flow_list_open(&display) && key.kind == KeyEventKind::Press =>
                 {
@@ -601,6 +643,7 @@ fn help_lines() -> Vec<Line<'static>> {
         key("[A] Show or hide inactive flows"),
         key("[Enter] Select, then open an address or flow"),
         key("[C] Capture packet headers of the open flow"),
+        key("[S] Save captured headers in the current directory"),
         key("[Esc] Go back, or quit from a tab"),
         key("[?] or [Esc] Close help"),
         key("[↑] [↓] Select a flow or scroll"),
@@ -1436,21 +1479,11 @@ mod tests {
         Ok(())
     }
 
-    fn packet(milliseconds: u64, flags: Option<u8>, payload: u16) -> Packet {
-        Packet {
-            timestamp: Duration::from_millis(milliseconds),
-            length: 54 + u32::from(payload),
-            payload,
-            ttl: 63,
-            identification: 7,
-            dont_fragment: true,
-            tcp: flags.map(|flags| crate::firewall::TcpHeader {
-                sequence: 4_000_000_000,
-                acknowledgment: 3_000_000_000,
-                flags,
-                window: 64_240,
-            }),
-        }
+    fn packet(milliseconds: u64, flags: u8, payload: u16) -> Packet {
+        let mut packet =
+            crate::firewall::sample_packet(Duration::from_millis(milliseconds), payload);
+        packet.tcp.as_mut().unwrap().flags = flags;
+        packet
     }
 
     /// Opens the packets of flow 1001 at second 2.
@@ -1472,7 +1505,7 @@ mod tests {
     #[test]
     fn lists_captured_headers_with_the_newest_first() -> Result<()> {
         let mut feed = packet_feed()?;
-        let packets = [packet(2001, Some(0x02), 0), packet(2500, Some(0x18), 900)];
+        let packets = [packet(2001, 0x02, 0), packet(2500, 0x18, 900)];
         assert!(feed.display.record_packets(&mut feed.nav, &packets, 12));
         assert!(!feed.display.record_packets(&mut feed.nav, &[], 12));
         let screen = feed.text()?;
@@ -1503,7 +1536,7 @@ mod tests {
     fn packet_view_keeps_its_place_and_honors_pause_reset_and_escape() -> Result<()> {
         let mut feed = packet_feed()?;
         let batch = |range: std::ops::Range<u16>| -> Vec<_> {
-            range.map(|id| packet(2000, Some(0x10), id)).collect()
+            range.map(|id| packet(2000, 0x10, id)).collect()
         };
         feed.display
             .record_packets(&mut feed.nav, &batch(100..1200), 0);
@@ -1540,6 +1573,36 @@ mod tests {
         assert!(feed.text()?.contains("[C] Capture packets"));
         assert!(feed.display.back(&mut feed.nav));
         assert!(feed.nav.flow_list_open(&feed.display));
+        Ok(())
+    }
+
+    #[test]
+    fn saves_the_packets_on_the_screen_and_reports_failures() -> Result<()> {
+        let mut feed = packet_feed()?;
+        let directory = std::env::temp_dir().join(format!("skarn-save-{}", std::process::id()));
+        feed.display.save_packets(&directory, Duration::ZERO);
+        assert!(feed.text()?.contains("No packets to save yet"));
+
+        let packets = [packet(2001, 0x02, 0), packet(2500, 0x18, 900)];
+        feed.display.record_packets(&mut feed.nav, &packets, 0);
+        feed.display.save_packets(&directory, Duration::ZERO);
+        assert!(feed.text()?.contains("Failed to save the packets"));
+
+        std::fs::create_dir(&directory)?;
+        feed.display.toggle_pause(Duration::from_secs(3));
+        feed.display.record_packets(&mut feed.nav, &packets, 0);
+        feed.display.save_packets(&directory, Duration::ZERO);
+        let name = "skarn-tcp-10.0.0.1_1001-192.0.2.1_443.pcap";
+        let file = std::fs::read(directory.join(name));
+        std::fs::remove_dir_all(&directory)?;
+        // Only the two packets on the paused screen, oldest first.
+        let file = file?;
+        assert_eq!(file.len(), 24 + 2 * (16 + 54));
+        assert_eq!(file[24..32], [2, 0, 0, 0, 0x40, 0x42, 0x0f, 0]);
+        for _ in 0..2 {
+            assert!(feed.text()?.contains(&format!("Saved {name} (2 packets)")));
+            feed.display.toggle_pause(Duration::from_secs(3));
+        }
         Ok(())
     }
 }

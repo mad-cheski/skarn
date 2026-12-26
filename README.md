@@ -15,6 +15,7 @@ Think of it as `htop` for network traffic.
 - **Traffic aggregation** — group flows by source, destination, or individual flow to investigate where traffic comes from and where it goes.
 - **Flow inspection** — open a flow to see its totals, age, rates, and 60-second graphs. Inactive flows are hidden by default.
 - **Packet header capture** — follow the packets of one flow live, with TCP flags, sequence numbers, TTL, and sizes.
+- **PCAP export** — save the captured headers to a file for Wireshark or `tcpdump`.
 - **Interactive terminal UI** — navigate between views without interrupting traffic collection.
 
 Skarn focuses on ingress observability at this stage of development. Flow tracking uses a bounded kernel map, so historical flow entries may be evicted as new flows arrive.
@@ -68,6 +69,8 @@ The application includes an **Overview** tab for interface-wide statistics and a
 Traffic rates represent the most recent measurement interval and return to zero when traffic stops. Cumulative counters remain available until the applicable statistics are reset. By default, a flow without packets for more than 5 seconds is shown as idle, and it is hidden after 30 seconds. Press `[A]` to show inactive flows, or change these limits with `--flow-active-secs` and `--flow-idle-secs`.
 
 Select a row with the arrow keys and press `[Enter]` to open it. An address lists its flows, and a flow opens its details. From there, `[C]` captures the packet headers of that flow, and `[Esc]` stops the capture and goes back.
+
+While capturing, press `[S]` to save the listed packets, up to the last 1,000, to a new `.pcap` file in the current directory. The file contains only the headers and records the original size of each packet, so Wireshark shows the packets as truncated. Only the user who started Skarn can read it, including when it runs through `sudo`.
 
 ## Architecture
 
@@ -147,7 +150,7 @@ cargo test
 - [x] IPv4 TCP/UDP flow tracking and aggregation
 - [x] Individual flow inspection and activity filtering
 - [x] Selective packet capture and header inspection
-- [ ] PCAP export
+- [x] PCAP export
 - [ ] IPv6 flow tracking and bidirectional traffic visibility
 - [ ] Passive monitoring of existing services
 - [ ] A TCP/UDP diagnostic server and client for connectivity testing, with support for conventional clients

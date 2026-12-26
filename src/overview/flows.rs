@@ -21,7 +21,7 @@ use ratatui::{
 use super::theme;
 use crate::{
     bpf::types::skarn_flow_stats,
-    firewall::{FlowCounters, FlowKey, TrafficStats},
+    firewall::{FlowCounters, FlowKey, TrafficStats, protocol_name},
     metrics::{TrafficRate, calculate_rate, counter_delta, packet_share},
 };
 
@@ -622,14 +622,6 @@ fn label_text(label: Label, height: u16, width: u16) -> Text<'static> {
                 ])
             }
         }
-    }
-}
-
-pub(super) fn protocol_name(protocol: u8) -> &'static str {
-    match protocol {
-        6 => "TCP",
-        17 => "UDP",
-        _ => "IP",
     }
 }
 

@@ -4,6 +4,7 @@ mod firewall;
 mod metrics;
 mod network;
 mod overview;
+mod pcap;
 
 use std::ffi::OsStr;
 use std::mem::MaybeUninit;

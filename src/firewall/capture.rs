@@ -9,6 +9,8 @@ const STATE_BYTES: usize = 32;
 const MISSED_OFFSET: usize = 24;
 const RECORD_HEADER_BYTES: usize = 16;
 const ETHERNET_BYTES: usize = 14;
+/// Must match `CAPTURE_BYTES` in `bpf/include/maps/capture.h`.
+pub(crate) const CAPTURE_BYTES: usize = 134;
 /// More records than the ring holds, so one read cannot chase a fast sender forever.
 const RECORDS_PER_READ: usize = 8192;
 
@@ -23,6 +25,15 @@ pub(crate) struct Packet {
     pub(crate) identification: u16,
     pub(crate) dont_fragment: bool,
     pub(crate) tcp: Option<TcpHeader>,
+    headers: [u8; CAPTURE_BYTES],
+    headers_length: usize,
+}
+
+impl Packet {
+    /// The Ethernet, IPv4 and transport headers, without any payload.
+    pub(crate) fn headers(&self) -> &[u8] {
+        &self.headers[..self.headers_length]
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,19 +182,51 @@ fn parse_record(record: &[u8]) -> Option<(FlowKey, Packet)> {
         destination: SocketAddrV4::new(address(16), word(ports, 2)),
         protocol,
     };
-    let headers = (ip_bytes + transport_bytes) as u16;
+    let headers_length = ETHERNET_BYTES + ip_bytes + transport_bytes;
+    let mut headers = [0; CAPTURE_BYTES];
+    headers
+        .get_mut(..headers_length)?
+        .copy_from_slice(frame.get(..headers_length)?);
     Some((
         flow,
         Packet {
             timestamp: Duration::from_nanos(timestamp),
             length,
-            payload: word(ip_header, 2).saturating_sub(headers),
+            payload: word(ip_header, 2).saturating_sub((ip_bytes + transport_bytes) as u16),
             ttl: ip_header[8],
             identification: word(ip_header, 4),
             dont_fragment: ip_header[6] & 0x40 != 0,
             tcp,
+            headers,
+            headers_length,
         },
     ))
+}
+
+/// A TCP packet without options, for tests of code that uses captured packets.
+#[cfg(test)]
+pub(crate) fn sample_packet(timestamp: Duration, payload: u16) -> Packet {
+    let mut headers = [0; CAPTURE_BYTES];
+    headers[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+    headers[14] = 0x45;
+    headers[23] = 6;
+    headers[46] = 0x50;
+    Packet {
+        timestamp,
+        length: 54 + u32::from(payload),
+        payload,
+        ttl: 63,
+        identification: 7,
+        dont_fragment: true,
+        tcp: Some(TcpHeader {
+            sequence: 4_000_000_000,
+            acknowledgment: 3_000_000_000,
+            flags: 0x10,
+            window: 64_240,
+        }),
+        headers,
+        headers_length: 54,
+    }
 }
 
 #[cfg(test)]
@@ -228,6 +271,8 @@ mod tests {
         } else {
             segment[4..6].copy_from_slice(&((8 + payload) as u16).to_be_bytes());
         }
+        // Payload bytes must never reach the captured headers.
+        segment[transport..].fill(0xee);
         frame
     }
 
@@ -240,7 +285,11 @@ mod tests {
         record
     }
 
-    fn expected(protocol: u8, length: u32, payload: u16) -> Packet {
+    fn expected(flow: FlowKey, length: u32, payload: u16) -> Packet {
+        let headers_length = length as usize - usize::from(payload);
+        let mut headers = [0; CAPTURE_BYTES];
+        headers[..headers_length]
+            .copy_from_slice(&frame(flow, usize::from(payload))[..headers_length]);
         Packet {
             timestamp: Duration::from_secs(5),
             length,
@@ -248,12 +297,14 @@ mod tests {
             ttl: 63,
             identification: 0xabcd,
             dont_fragment: true,
-            tcp: (protocol == 6).then_some(TcpHeader {
+            tcp: (flow.protocol == 6).then_some(TcpHeader {
                 sequence: 0x0102_0304,
                 acknowledgment: 0x0506_0708,
                 flags: 0x18,
                 window: 512,
             }),
+            headers,
+            headers_length,
         }
     }
 
@@ -261,11 +312,11 @@ mod tests {
     fn parses_headers_with_options_from_a_truncated_frame() {
         let tcp = flow(1001, 6);
         let bytes = record(&frame(tcp, 1000), 134);
-        assert_eq!(parse_record(&bytes), Some((tcp, expected(6, 1070, 1000))));
+        assert_eq!(parse_record(&bytes), Some((tcp, expected(tcp, 1070, 1000))));
 
         let udp = flow(1002, 17);
         let bytes = record(&frame(udp, 0), 46);
-        assert_eq!(parse_record(&bytes), Some((udp, expected(17, 46, 0))));
+        assert_eq!(parse_record(&bytes), Some((udp, expected(udp, 46, 0))));
     }
 
     #[test]
@@ -273,7 +324,7 @@ mod tests {
         let frame = frame(flow(1001, 6), 0);
         assert!(parse_record(&[]).is_none());
         // Each length cuts a different header.
-        for captured in [0, 13, 30, 40, 57] {
+        for captured in [0, 13, 30, 40, 57, 69] {
             assert!(parse_record(&record(&frame, captured)).is_none());
         }
         let mut oversized = record(&frame, 70);
@@ -316,7 +367,10 @@ mod tests {
                 ..packet
             })
             .collect();
-        assert_eq!(packets, [expected(6, 1070, 1000), expected(6, 70, 0)]);
+        assert_eq!(
+            packets,
+            [expected(selected, 1070, 1000), expected(selected, 70, 0)]
+        );
 
         // A full ring loses packets, counts them and works again after a read.
         send(selected, 0, 10_000)?;
