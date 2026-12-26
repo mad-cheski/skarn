@@ -99,12 +99,11 @@ flowchart TD
 | Metrics collector | Calculate traffic rates and aggregate flow statistics |
 | Terminal UI       | Present live metrics and interactive views            |
 
-Each eBPF program serves one use, so a command loads only the code and maps it needs.
+Each eBPF program serves one use, so a command loads only the code and maps it needs. There is one program today, and other uses can add their own.
 
 | Program             | Used by          | Purpose                                                           |
 | ------------------- | ---------------- | ----------------------------------------------------------------- |
 | `default_xdp.bpf.c` | `skarn overview` | Counters, flow tracking, and header capture. Never drops packets. |
-| `filter_xdp.bpf.c`  | `skarn run`      | Packet totals and IPv4 source rules.                              |
 
 Global and protocol counters use per-CPU storage to reduce contention. Flow records use one bounded `BPF_MAP_TYPE_LRU_HASH` for IPv4 and another for IPv6, each with a capacity of 65,536 entries, so traffic of one version does not evict flows of the other. Each record contains packet and byte counters along with first-seen and last-seen timestamps.
 

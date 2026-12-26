@@ -6,11 +6,6 @@ pub(crate) mod default_xdp {
     include!(concat!(env!("OUT_DIR"), "/default_xdp.skel.rs"));
 }
 
-/// Applies source rules for `skarn run`.
-pub(crate) mod filter_xdp {
-    include!(concat!(env!("OUT_DIR"), "/filter_xdp.skel.rs"));
-}
-
 pub(crate) use self::default_xdp::types;
 
 const _: () = {
