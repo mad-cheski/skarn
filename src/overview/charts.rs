@@ -1,7 +1,11 @@
 use std::{collections::VecDeque, time::Duration};
 
-use ratatui::{style::Stylize, text::Line};
+use ratatui::{
+    style::{Color, Stylize},
+    text::Line,
+};
 
+use super::theme;
 use crate::metrics::Snapshot;
 
 const WINDOW_SECONDS: usize = 60;
@@ -70,24 +74,28 @@ pub(super) fn lines(
     let [top, upper, lower, bottom] = bandwidth_plot(&window, width);
 
     [
-        chart_title("BANDWIDTH", width),
+        chart_title("BANDWIDTH", theme::BANDWIDTH, width),
         top,
         upper,
         lower,
         bottom,
         Line::default(),
-        chart_title("PACKETS", width),
+        chart_title("PACKETS", theme::PACKETS, width),
         packet_plot(&window, width),
     ]
 }
 
-fn chart_title(title: &'static str, width: usize) -> Line<'static> {
+fn chart_title(title: &'static str, color: Color, width: usize) -> Line<'static> {
     let period = "Last 60s";
     let spacing = width.saturating_sub(title.len() + period.len());
     if spacing == 0 {
-        return Line::from(title).bold();
+        return Line::from(title.fg(color).bold());
     }
-    Line::from(vec![title.bold(), " ".repeat(spacing).into(), period.dim()])
+    Line::from(vec![
+        title.fg(color).bold(),
+        " ".repeat(spacing).into(),
+        period.dim(),
+    ])
 }
 
 fn columns(
@@ -160,7 +168,7 @@ fn bandwidth_plot(
         let axis = format!("{label:>label_width$} {axis}");
         Line::from(vec![
             axis.dim(),
-            plot[row].iter().collect::<String>().into(),
+            plot[row].iter().collect::<String>().fg(theme::BANDWIDTH),
         ])
     })
 }
@@ -210,7 +218,7 @@ fn packet_plot(window: &[Option<TrafficSample>], width: usize) -> Line<'static> 
         })
         .collect();
 
-    Line::from(format!(" {bars}"))
+    Line::from(format!(" {bars}").fg(theme::PACKETS))
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 use ratatui::{style::Stylize, text::Line};
 
-use super::UNAVAILABLE;
+use super::{UNAVAILABLE, theme};
 use crate::metrics::{ProtocolRate, Snapshot};
 
 pub(super) fn lines(stats: Option<Snapshot>, width: usize) -> [Line<'static>; 4] {
@@ -35,9 +35,17 @@ pub(super) fn lines(stats: Option<Snapshot>, width: usize) -> [Line<'static>; 4]
     let gap = if table_width + 6 <= width { "  " } else { " " };
 
     let [header, tcp, udp, icmp] = rows.map(|[protocol, pps, bandwidth, share]| {
-        Line::from(format!(
-            "{protocol:<protocol_width$}{gap}{pps:>pps_width$}{gap}{bandwidth:>bandwidth_width$}{gap}{share:>share_width$}"
-        ))
+        Line::from(vec![
+            format!("{protocol:<protocol_width$}{gap}").into(),
+            format!("{pps:>pps_width$}{gap}").fg(theme::PACKETS),
+            format!("{bandwidth:>bandwidth_width$}{gap}").fg(theme::BANDWIDTH),
+            format!("{share:>share_width$}").into(),
+        ])
     });
-    [header.bold(), tcp, udp, icmp]
+    [
+        Line::from(theme::section(header.to_string())),
+        tcp,
+        udp,
+        icmp,
+    ]
 }

@@ -2,6 +2,7 @@ mod charts;
 mod flows;
 mod inspector;
 mod protocols;
+mod theme;
 
 use std::{
     io::{IsTerminal, stdin, stdout},
@@ -19,7 +20,7 @@ use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::{
     DefaultTerminal, Frame,
     layout::{Constraint, Layout},
-    style::Stylize,
+    style::{Style, Stylize},
     text::{Line, Span},
     widgets::Paragraph,
 };
@@ -412,7 +413,7 @@ fn render(
     }
 
     let width = usize::from(area.width);
-    let mut header = header_lines(name, elapsed, width, nav.tab);
+    let mut header = header_lines(name, elapsed, width, nav.tab, paused);
     let mut footer = shortcut_lines(paused, width);
     let fields = if nav.help {
         Some(help_lines())
@@ -485,41 +486,58 @@ fn render(
 
 fn shortcut_lines(paused: bool, width: usize) -> Vec<Line<'static>> {
     let pause = if paused { "[P] Resume" } else { "[P] Pause" };
-    let full = format!("[Q] Quit  {pause}  [R] Reset stats  [?] Help");
+    let dim = Style::new().dim();
+    let mut quit = theme::shortcuts("[Q] Quit  ", dim);
+    quit.extend(theme::shortcuts(
+        pause,
+        if paused {
+            Style::new().fg(theme::WARNING)
+        } else {
+            dim
+        },
+    ));
+    let other = theme::shortcuts("[R] Reset stats  [?] Help", dim);
+    let mut full = Line::from(quit.clone());
+    full.push_span("  ");
+    full.extend(other.clone());
     let mut lines = vec![Line::from("-".repeat(width)).dim()];
-    if full.len() <= width {
-        lines.push(Line::from(full));
+    if full.width() <= width {
+        lines.push(full);
     } else {
-        lines.extend([
-            Line::from(format!("[Q] Quit  {pause}")),
-            Line::from("[R] Reset stats  [?] Help"),
-        ]);
+        lines.extend([Line::from(quit), Line::from(other)]);
     }
     lines
 }
 
 fn help_lines() -> Vec<Line<'static>> {
+    let key = |text| Line::from(theme::shortcuts(text, Style::new()));
     vec![
-        Line::from("HELP").bold(),
-        Line::from("[Q] Quit the overview"),
-        Line::from("[P] Pause or resume the display"),
-        Line::from("[R] Reset stats and clear the graphs"),
-        Line::from("[Tab] or [←] [→] Switch tabs"),
-        Line::from("[G] Change the grouping in Flows"),
-        Line::from("[A] Show or hide inactive flows"),
-        Line::from("[Enter] Select, then open an address or flow"),
-        Line::from("[Esc] Go back, or quit from a tab"),
-        Line::from("[?] or [Esc] Close help"),
-        Line::from("[↑] [↓] Select a flow or scroll"),
+        Line::from(theme::section("HELP")),
+        key("[Q] Quit the overview"),
+        key("[P] Pause or resume the display"),
+        key("[R] Reset stats and clear the graphs"),
+        key("[Tab] or [←] [→] Switch tabs"),
+        key("[G] Change the grouping in Flows"),
+        key("[A] Show or hide inactive flows"),
+        key("[Enter] Select, then open an address or flow"),
+        key("[Esc] Go back, or quit from a tab"),
+        key("[?] or [Esc] Close help"),
+        key("[↑] [↓] Select a flow or scroll"),
         Line::default(),
-        Line::from("SHARE is the percentage of all packets"),
-        Line::from("in the latest sample."),
-        Line::from("FLOWS counts entries included by the filter."),
-        Line::from("A flow's peak and graphs start when it is opened."),
+        Line::from("SHARE is the percentage of all packets").dim(),
+        Line::from("in the latest sample.").dim(),
+        Line::from("FLOWS counts entries included by the filter.").dim(),
+        Line::from("A flow's peak and graphs start when it is opened.").dim(),
     ]
 }
 
-fn header_lines(name: &str, elapsed: Duration, width: usize, tab: Tab) -> Vec<Line<'static>> {
+fn header_lines(
+    name: &str,
+    elapsed: Duration,
+    width: usize,
+    tab: Tab,
+    paused: bool,
+) -> Vec<Line<'static>> {
     let seconds = elapsed.as_secs();
     let time = format!(
         "{name} | {:02}:{:02}:{:02}",
@@ -528,37 +546,47 @@ fn header_lines(name: &str, elapsed: Duration, width: usize, tab: Tab) -> Vec<Li
         seconds % 60
     );
     let title = "SKARN / OVERVIEW";
-    let mut lines = if width > title.len() + time.chars().count() {
-        let gap = width - title.len() - time.chars().count();
-        vec![Line::from(vec![
-            title.bold(),
-            " ".repeat(gap).into(),
-            time.into(),
-        ])]
+    // The clock stops while the display is paused.
+    let time = if paused {
+        time.fg(theme::WARNING).bold()
     } else {
-        vec![Line::from(title).bold(), Line::from(time)]
+        time.into()
+    };
+    let title_width = title.len() + time.width();
+    let title = theme::section(title);
+    let mut lines = if width > title_width {
+        let gap = width - title_width;
+        vec![Line::from(vec![title, " ".repeat(gap).into(), time])]
+    } else {
+        vec![Line::from(title), Line::from(time)]
     };
 
     lines.push(Line::from("-".repeat(width)).dim());
     lines.push(Line::from(vec![
-        option_label("Overview", tab == Tab::Overview),
+        tab_label("Overview", tab == Tab::Overview),
         "      ".into(),
-        option_label("Flows", tab == Tab::Flows),
-        "   [Tab]".dim(),
+        tab_label("Flows", tab == Tab::Flows),
+        "   ".into(),
+        "[Tab]".fg(theme::ACCENT),
     ]));
     lines
 }
 
+fn tab_label(label: &'static str, selected: bool) -> Span<'static> {
+    let span = option_label(label, selected);
+    if selected { span.reversed() } else { span }
+}
+
 fn option_label(label: &'static str, selected: bool) -> Span<'static> {
     if selected {
-        format!("[{label}]").cyan().bold()
+        format!("[{label}]").fg(theme::ACCENT).bold()
     } else {
         label.into()
     }
 }
 
 fn interface_lines(interface: Option<&NetworkInterface>, width: usize) -> Vec<Line<'static>> {
-    let mut lines = vec![Line::from("INTERFACE").bold()];
+    let mut lines = vec![Line::from(theme::section("INTERFACE"))];
 
     let addresses = interface.and_then(|i| i.ipv4_addresses.as_deref());
     let first_address = match addresses {
@@ -570,27 +598,38 @@ fn interface_lines(interface: Option<&NetworkInterface>, width: usize) -> Vec<Li
         .and_then(|i| i.mtu)
         .map_or_else(|| UNAVAILABLE.to_owned(), |mtu| mtu.to_string());
     let state = match interface {
-        Some(i) if i.is_up => "UP",
-        Some(_) => "DOWN",
-        None => UNAVAILABLE,
+        Some(i) if i.is_up => "UP".fg(theme::GOOD),
+        Some(_) => "DOWN".fg(theme::BAD),
+        None => UNAVAILABLE.into(),
     };
     let xdp = match interface.and_then(|i| i.xdp) {
-        Some(XdpMode::Native) => "Native",
-        Some(XdpMode::Generic) => "Generic",
-        Some(XdpMode::Offload) => "Offload",
-        Some(XdpMode::Detached) => "Detached",
-        Some(XdpMode::Multiple) => "Multiple",
-        None => UNAVAILABLE,
+        Some(XdpMode::Native) => "Native".fg(theme::GOOD),
+        // Works, but runs after the kernel has allocated the packet buffer.
+        Some(XdpMode::Generic) => "Generic".fg(theme::WARNING),
+        Some(XdpMode::Offload) => "Offload".fg(theme::GOOD),
+        Some(XdpMode::Detached) => "Detached".fg(theme::BAD),
+        Some(XdpMode::Multiple) => "Multiple".fg(theme::WARNING),
+        None => UNAVAILABLE.into(),
     };
 
-    let address_row = format!("Address    {first_address:<18}  MTU     {mtu}");
-    let state_row = format!("State      {state:<18}  XDP     {xdp}");
-    let columns_fit = address_row.chars().count().max(state_row.chars().count()) <= width;
-    if columns_fit {
-        lines.push(Line::from(address_row));
+    let field = |label: &str, value: Span<'static>| vec![format!("{label:<11}").dim(), value];
+    let row = |left: Vec<Span<'static>>, label: &str, value: Span<'static>| {
+        let mut row = Line::from(left);
+        row.push_span(" ".repeat(31_usize.saturating_sub(row.width())));
+        row.push_span(format!("{label:<8}").dim());
+        row.push_span(value);
+        row
+    };
+    let address = field("Address", first_address.into());
+    let state = field("State", state);
+    let address_row = row(address.clone(), "MTU", mtu.clone().into());
+    let state_row = row(state.clone(), "XDP", xdp.clone());
+    let columns_fit = address_row.width().max(state_row.width()) <= width;
+    lines.push(if columns_fit {
+        address_row
     } else {
-        lines.push(Line::from(format!("Address    {first_address}")));
-    }
+        Line::from(address)
+    });
 
     if let Some([_, rest @ ..]) = addresses {
         lines.extend(
@@ -600,12 +639,12 @@ fn interface_lines(interface: Option<&NetworkInterface>, width: usize) -> Vec<Li
     }
 
     if columns_fit {
-        lines.push(Line::from(state_row));
+        lines.push(state_row);
     } else {
         lines.extend([
-            Line::from(format!("MTU        {mtu}")),
-            Line::from(format!("State      {state}")),
-            Line::from(format!("XDP        {xdp}")),
+            Line::from(field("MTU", mtu.into())),
+            Line::from(state),
+            Line::from(field("XDP", xdp)),
         ]);
     }
     lines.push(Line::default());
@@ -639,14 +678,37 @@ fn ingress_lines(stats: Option<Snapshot>, width: usize) -> [Line<'static>; 5] {
         .max()
         .unwrap_or(0);
     let [current, average, peak, total] = rows.map(|(label, (left, right))| {
-        let row = format!("{label:<11}{left:<left_width$}    {right}");
-        if row.chars().count() > width {
-            return Line::from(format!("{label} {left} {right}"));
+        let colors = |left: String, gap: &'static str, right: String| {
+            if label == "Total" {
+                [left.into(), gap.into(), right.into()]
+            } else {
+                [
+                    left.fg(theme::BANDWIDTH),
+                    gap.into(),
+                    right.fg(theme::PACKETS),
+                ]
+            }
+        };
+        let mut row = Line::from(format!("{label:<11}").dim());
+        row.extend(colors(
+            format!("{left:<left_width$}"),
+            "    ",
+            right.clone(),
+        ));
+        if row.width() > width {
+            row = Line::from(format!("{label} ").dim());
+            row.extend(colors(left, " ", right));
         }
-        Line::from(row)
+        row
     });
 
-    [Line::from("INGRESS").bold(), current, average, peak, total]
+    [
+        Line::from(theme::section("INGRESS")),
+        current,
+        average,
+        peak,
+        total,
+    ]
 }
 
 #[cfg(test)]
@@ -1015,6 +1077,8 @@ mod tests {
                 .buffer()
                 .content()
                 .iter()
+                // The active tab above the list is also reversed.
+                .skip(5 * 80)
                 .filter(|cell| cell.modifier.contains(ratatui::style::Modifier::REVERSED))
                 .map(|cell| cell.symbol())
                 .collect())
@@ -1203,6 +1267,31 @@ mod tests {
         let screen = feed.text()?;
         assert!(screen.contains("DESTINATION 192.0.2.1  [Esc] Back"));
         assert!(screen.contains(":1001") && screen.contains("10.0.0.2:5000"));
+        Ok(())
+    }
+
+    #[test]
+    fn colors_states_and_highlights_the_whole_selected_row() -> Result<()> {
+        let mut feed = FlowFeed::new()?;
+        feed.sample(1, &[(1001, 1, 30), (1002, 1, 20)]);
+        feed.display.enter(&mut feed.nav);
+        let terminal = feed.screen(120, 24)?;
+        let row = |port: &str| {
+            let cells = terminal.backend().buffer().content();
+            cells
+                .chunks(120)
+                .find(|row| {
+                    let text: String = row.iter().map(|cell| cell.symbol()).collect();
+                    text.contains(port)
+                })
+                .unwrap()
+        };
+        assert!(row(":1001").iter().all(|cell| {
+            cell.fg == theme::ACCENT && cell.modifier.contains(ratatui::style::Modifier::REVERSED)
+        }));
+        for color in [theme::BANDWIDTH, theme::PACKETS, theme::GOOD] {
+            assert!(row(":1002").iter().any(|cell| cell.fg == color));
+        }
         Ok(())
     }
 }

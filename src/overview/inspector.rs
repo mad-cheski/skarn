@@ -1,11 +1,15 @@
 use std::time::Duration;
 
-use ratatui::{style::Stylize, text::Line};
+use ratatui::{
+    style::{Style, Stylize},
+    text::{Line, Span},
+};
 
 use super::{
     UNAVAILABLE,
     charts::{self, TrafficHistory, TrafficSample},
     flows::{FlowDetail, FlowSample, protocol_name},
+    theme,
 };
 use crate::{
     firewall::{FlowKey, TrafficStats},
@@ -85,35 +89,42 @@ impl Inspector {
     pub(super) fn lines(&self, elapsed: Duration, width: usize) -> Vec<Line<'static>> {
         let FlowDetail { key, counters, .. } = self.flow;
         let tracked = self.status == Status::Tracked;
-        let state = match self.status {
-            Status::Tracked => self.flow.activity.label(),
-            Status::Evicted => "EVICTED",
-            Status::Unavailable => "UNAVAILABLE",
+        let (state, state_color) = match self.status {
+            Status::Tracked => (self.flow.activity.label(), self.flow.activity.color()),
+            Status::Evicted => ("EVICTED", theme::BAD),
+            Status::Unavailable => ("UNAVAILABLE", theme::BAD),
         };
+        let state_span = state.fg(state_color).bold();
         let protocol = protocol_name(key.protocol);
         let title = format!("{protocol} {} → {}", key.source, key.destination);
         let back = "[Esc] Back";
         let mut lines = if 10 + title.chars().count() + state.len() + back.len() <= width {
             vec![Line::from(vec![
-                "FLOW  ".bold(),
-                title.into(),
+                theme::section("FLOW  "),
+                title.bold(),
                 "  ".into(),
-                state.bold(),
+                state_span,
                 "  ".into(),
-                back.dim(),
             ])]
         } else {
             vec![
-                Line::from(vec!["FLOW  ".bold(), state.bold(), "  ".into(), back.dim()]),
-                Line::from(format!("{protocol} {}", key.source)),
-                Line::from(format!("→ {}", key.destination)),
+                Line::from(vec![theme::section("FLOW  "), state_span, "  ".into()]),
+                Line::from(format!("{protocol} {}", key.source)).bold(),
+                Line::from(format!("→ {}", key.destination)).bold(),
             ]
         };
+        lines[0]
+            .spans
+            .extend(theme::shortcuts(back, Style::new().dim()));
         match self.status {
             Status::Tracked => {}
-            Status::Evicted => lines.push(Line::from("Left the flow map. Last known data:").dim()),
+            Status::Evicted => {
+                lines.push(Line::from("Left the flow map. Last known data:").fg(theme::WARNING))
+            }
             Status::Unavailable => {
-                lines.push(Line::from("Flow metrics unavailable. Last known data:").dim());
+                lines.push(
+                    Line::from("Flow metrics unavailable. Last known data:").fg(theme::WARNING),
+                );
             }
         }
         lines.push(Line::default());
@@ -129,36 +140,46 @@ impl Inspector {
                 format!("{} B", counters.bytes / counters.packets.max(1)),
             ),
         ];
-        let current = if tracked {
-            format_rate(self.flow.rate)
-        } else {
-            UNAVAILABLE.to_owned()
-        };
         let share = if tracked {
             format!("{:.1}%", self.flow.share)
         } else {
             UNAVAILABLE.to_owned()
         };
+        let current = if tracked {
+            rate_spans(self.flow.rate)
+        } else {
+            vec![UNAVAILABLE.into()]
+        };
         let rates = [
             ("Current", current),
-            ("Average", format_rate(self.average())),
-            ("Peak", format_rate(self.peak)),
-            ("Share", share),
+            ("Average", rate_spans(self.average())),
+            ("Peak", rate_spans(self.peak)),
+            ("Share", vec![share.into()]),
         ];
 
-        let field = |(label, value): &(&str, String)| format!("{label:<13}{value}");
+        let label = |label: &str| format!("{label:<13}").dim();
         if width >= TWO_COLUMN_WIDTH {
-            lines.extend(totals.iter().enumerate().map(|(index, total)| {
-                let right = rates
-                    .get(index)
-                    .map(|(label, value)| format!("{label:<10}{value}"))
-                    .unwrap_or_default();
-                Line::from(format!("{:<32}{right}", field(total)))
+            let mut rates = rates.into_iter();
+            lines.extend(totals.into_iter().map(|(name, value)| {
+                let mut spans = vec![label(name), format!("{value:<19}").into()];
+                if let Some((name, value)) = rates.next() {
+                    spans.push(format!("{name:<10}").dim());
+                    spans.extend(value);
+                }
+                Line::from(spans)
             }));
         } else {
-            lines.extend(totals.iter().map(|total| Line::from(field(total))));
+            lines.extend(
+                totals
+                    .into_iter()
+                    .map(|(name, value)| Line::from(vec![label(name), value.into()])),
+            );
             lines.push(Line::default());
-            lines.extend(rates.iter().map(|rate| Line::from(field(rate))));
+            lines.extend(rates.into_iter().map(|(name, value)| {
+                let mut spans = vec![label(name)];
+                spans.extend(value);
+                Line::from(spans)
+            }));
         }
         lines.push(Line::default());
         lines.extend(charts::lines(&self.history, elapsed, width));
@@ -183,8 +204,12 @@ impl Inspector {
     }
 }
 
-fn format_rate(rate: TrafficRate) -> String {
-    format!("{:.2} Mbps  {:.0} pps", rate.mbps, rate.pps)
+fn rate_spans(rate: TrafficRate) -> Vec<Span<'static>> {
+    vec![
+        format!("{:.2} Mbps", rate.mbps).fg(theme::BANDWIDTH),
+        "  ".into(),
+        format!("{:.0} pps", rate.pps).fg(theme::PACKETS),
+    ]
 }
 
 fn format_age(age: Duration) -> String {

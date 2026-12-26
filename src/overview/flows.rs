@@ -13,11 +13,12 @@ use nix::time::{ClockId, clock_gettime};
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
-    style::Stylize,
+    style::{Color, Style, Stylize},
     text::{Line, Text},
     widgets::{Cell, Paragraph, Row, Table},
 };
 
+use super::theme;
 use crate::{
     bpf::types::skarn_flow_stats,
     firewall::{FlowCounters, FlowKey, TrafficStats},
@@ -91,6 +92,14 @@ impl Activity {
             Self::Inactive => "INACTIVE",
             Self::Idle => "IDLE",
             Self::Active => "ACTIVE",
+        }
+    }
+
+    pub(super) fn color(self) -> Color {
+        match self {
+            Self::Active => theme::GOOD,
+            Self::Idle => theme::WARNING,
+            Self::Inactive => Color::Reset,
         }
     }
 }
@@ -420,13 +429,15 @@ pub(super) fn render(
             Group::Destination => "DESTINATION",
             _ => "SOURCE",
         };
-        vec![
-            format!("{title} {ip}").bold(),
+        let mut spans = vec![
+            theme::section(format!("{title} ")),
+            ip.to_string().bold(),
             "  ".into(),
-            "[Esc] Back  ".dim(),
-        ]
+        ];
+        spans.extend(theme::shortcuts("[Esc] Back  ", Style::new().dim()));
+        spans
     } else {
-        let mut spans = vec!["[G] Group by  ".dim()];
+        let mut spans = theme::shortcuts("[G] Group by  ", Style::new().dim());
         for (index, label) in ["Source", "Destination", "Flow"].into_iter().enumerate() {
             spans.push(super::option_label(label, group as usize == index));
             spans.push("  ".into());
@@ -443,13 +454,16 @@ pub(super) fn render(
     } else {
         "[Enter] Select"
     };
-    let toggle = format!("{toggle}  {enter}").dim();
+    let toggle = Line::from(theme::shortcuts(
+        &format!("{toggle}  {enter}"),
+        Style::new().dim(),
+    ));
     let mut grouping = Line::from(spans);
     let controls = if grouping.width() + toggle.width() <= usize::from(area.width) {
-        grouping.spans.push(toggle);
+        grouping.spans.extend(toggle.spans);
         vec![grouping]
     } else {
-        vec![grouping, Line::from(toggle)]
+        vec![grouping, toggle]
     };
     let [selector, body] = Layout::vertical([
         Constraint::Length(controls.len() as u16),
@@ -459,7 +473,10 @@ pub(super) fn render(
     frame.render_widget(Paragraph::new(controls), selector);
 
     let Some(sample) = sample else {
-        frame.render_widget(Paragraph::new("Flow metrics unavailable").dim(), body);
+        frame.render_widget(
+            Paragraph::new("Flow metrics unavailable").fg(theme::WARNING),
+            body,
+        );
         return;
     };
     let widths = if body.width >= 68 {
@@ -479,7 +496,7 @@ pub(super) fn render(
     }
     if label_width < minimum {
         frame.render_widget(
-            Paragraph::new("Widen the terminal to show flows").dim(),
+            Paragraph::new("Widen the terminal to show flows").fg(theme::WARNING),
             body,
         );
         return;
@@ -505,6 +522,7 @@ pub(super) fn render(
         .into_iter()
         .chain(state_column.then(|| right("STATE"))),
     )
+    .fg(theme::ACCENT)
     .bold();
     let table = Table::new(
         rows.iter()
@@ -514,31 +532,41 @@ pub(super) fn render(
             .map(|(index, row)| {
                 let traffic = calculate_rate(row.traffic, sample.elapsed);
                 let share = packet_share(row.traffic.packets, sample.interval_packets);
+                // Cell colors would leave gaps in the highlight of the selected row.
+                let highlighted = selected == Some(index);
+                let color = |cell: Cell<'static>, color| {
+                    if highlighted { cell } else { cell.fg(color) }
+                };
+                let state = || {
+                    let style = if highlighted {
+                        Style::new()
+                    } else {
+                        Style::new().fg(row.activity.color())
+                    };
+                    Line::styled(row.activity.label(), style)
+                };
                 let mut label = label_text(row.label, label_height);
                 if !state_column {
-                    label.lines.push(Line::from(row.activity.label()));
+                    label.lines.push(state());
                 }
                 let display = Row::new(
                     [
                         Cell::from(label),
                         right(row.count.to_string()),
-                        right(format!("{:.2}", traffic.mbps)),
-                        right(format!("{:.0}", traffic.pps)),
+                        color(right(format!("{:.2}", traffic.mbps)), theme::BANDWIDTH),
+                        color(right(format!("{:.0}", traffic.pps)), theme::PACKETS),
                         right(format!("{share:.1}%")),
                     ]
                     .into_iter()
-                    .chain(state_column.then(|| right(row.activity.label()))),
+                    .chain(state_column.then(|| Cell::from(state().right_aligned()))),
                 )
                 .height(height);
-                let display = if row.activity == Activity::Active {
+                if highlighted {
+                    display.fg(theme::ACCENT).bold().reversed()
+                } else if row.activity == Activity::Active {
                     display
                 } else {
                     display.dim()
-                };
-                if selected == Some(index) {
-                    display.reversed()
-                } else {
-                    display
                 }
             }),
         std::iter::once(label_width)
