@@ -1,5 +1,6 @@
 mod charts;
 mod flows;
+mod inspector;
 mod protocols;
 
 use std::{
@@ -25,7 +26,8 @@ use ratatui::{
 use tokio::runtime::{Builder, Runtime};
 
 use self::charts::TrafficHistory;
-use self::flows::{ActivityLimits, FlowCollector, FlowSample, Group};
+use self::flows::{ActivityLimits, FlowCollector, FlowList, FlowSample};
+use self::inspector::Inspector;
 use crate::{
     firewall::{Firewall, FlowCounters, IngressStats},
     metrics::{Collector, Snapshot, TrafficRate},
@@ -79,6 +81,7 @@ pub(crate) fn run(name: &str, flow_active_secs: u64, flow_idle_secs: u64) -> Res
         history: TrafficHistory::default(),
         flows: Some(Rc::default()),
         flow_activity,
+        inspector: None,
     };
 
     let mut terminal = match ratatui::try_init() {
@@ -114,6 +117,116 @@ struct Overview {
     history: TrafficHistory,
     flows: Option<Rc<FlowSample>>,
     flow_activity: ActivityLimits,
+    inspector: Option<Inspector>,
+}
+
+/// The live data and, while paused, the frozen copy on the screen.
+struct Display {
+    live: Overview,
+    paused: Option<(Overview, Duration)>,
+}
+
+impl Display {
+    fn shown(&self) -> &Overview {
+        self.paused
+            .as_ref()
+            .map_or(&self.live, |(overview, _)| overview)
+    }
+
+    fn update(
+        &mut self,
+        elapsed: Duration,
+        stats: Option<Snapshot>,
+        flows: Option<Rc<FlowSample>>,
+    ) {
+        self.live.stats = stats;
+        self.live.flows = flows;
+        self.live.history.record(elapsed, stats);
+        if let Some(inspector) = &mut self.live.inspector {
+            inspector.observe(self.live.flows.as_deref());
+        }
+    }
+
+    fn toggle_pause(&mut self, elapsed: Duration) {
+        self.paused = match self.paused {
+            Some(_) => None,
+            None => Some((self.live.clone(), elapsed)),
+        };
+    }
+
+    fn reset(&mut self, flows: Option<Rc<FlowSample>>) {
+        let paused = self.paused.as_mut().map(|(overview, _)| overview);
+        for overview in std::iter::once(&mut self.live).chain(paused) {
+            overview.flows = overview.stats.and(flows.clone());
+            overview.stats = overview.stats.map(|_| Snapshot::default());
+            overview.history = TrafficHistory::default();
+            if let Some(inspector) = &mut overview.inspector {
+                inspector.observe(overview.flows.as_deref());
+            }
+        }
+    }
+
+    fn enter(&mut self, nav: &mut Navigation) {
+        let Some(sample) = self.shown().flows.clone() else {
+            return;
+        };
+        let Some(key) = nav.flows.enter(&sample) else {
+            return;
+        };
+        let inspector = Inspector::open(&sample, key);
+        if let Some((overview, _)) = &mut self.paused {
+            overview.inspector.clone_from(&inspector);
+        }
+        self.live.inspector = inspector;
+        if self.paused.is_some()
+            && let Some(inspector) = &mut self.live.inspector
+        {
+            inspector.observe(self.live.flows.as_deref());
+        }
+        nav.inspector_scroll = 0;
+    }
+
+    /// Closes the innermost view. Returns false when there is nothing to close.
+    fn back(&mut self, nav: &mut Navigation) -> bool {
+        if nav.help {
+            nav.help = false;
+            return true;
+        }
+        if nav.tab != Tab::Flows {
+            return false;
+        }
+        if self.live.inspector.is_none() {
+            return false;
+        }
+        self.live.inspector = None;
+        if let Some((overview, _)) = &mut self.paused {
+            overview.inspector = None;
+        }
+        true
+    }
+
+    fn arrow(&self, nav: &mut Navigation, down: bool) {
+        let overview = self.shown();
+        let scroll = if nav.help {
+            &mut nav.help_scroll
+        } else if nav.tab == Tab::Overview {
+            &mut nav.overview_scroll
+        } else if overview.inspector.is_some() {
+            &mut nav.inspector_scroll
+        } else {
+            match &overview.flows {
+                Some(sample) if down => nav.flows.select_next(sample),
+                Some(sample) => nav.flows.select_previous(sample),
+                None => {}
+            }
+            return;
+        };
+        *scroll = if down {
+            scroll.saturating_add(1)
+        } else {
+            scroll.saturating_sub(1)
+        };
+    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -126,10 +239,9 @@ enum Tab {
 #[derive(Default)]
 struct Navigation {
     tab: Tab,
-    group: Group,
+    flows: FlowList,
     overview_scroll: u16,
-    flow_scroll: u16,
-    show_inactive: bool,
+    inspector_scroll: u16,
     help: bool,
     help_scroll: u16,
 }
@@ -142,12 +254,8 @@ impl Navigation {
         };
     }
 
-    fn scroll(&mut self) -> &mut u16 {
-        match (self.help, self.tab) {
-            (true, _) => &mut self.help_scroll,
-            (false, Tab::Overview) => &mut self.overview_scroll,
-            (false, Tab::Flows) => &mut self.flow_scroll,
-        }
+    fn flow_list_open(&self, display: &Display) -> bool {
+        !self.help && self.tab == Tab::Flows && display.shown().inspector.is_none()
     }
 }
 
@@ -157,7 +265,7 @@ fn run_loop(
     runtime: &Runtime,
     handle: &rtnetlink::Handle,
     shutdown: &AtomicBool,
-    mut overview: Overview,
+    overview: Overview,
     mut read_stats: impl FnMut() -> Result<(IngressStats, Option<FlowCounters>)>,
 ) -> Result<()> {
     let started = overview.started;
@@ -166,14 +274,17 @@ fn run_loop(
     let mut flow_collector = FlowCollector::new(started, overview.flow_activity);
     let mut next_refresh = started + REFRESH_INTERVAL;
     let mut redraw = true;
-    let mut paused = None;
+    let mut display = Display {
+        live: overview,
+        paused: None,
+    };
     let mut nav = Navigation::default();
 
     while !shutdown.load(Ordering::Relaxed) {
         if Instant::now() >= next_refresh {
             next_refresh = Instant::now() + REFRESH_INTERVAL;
-            overview.interface = runtime.block_on(NetworkInterface::read(handle, name)).ok();
-            (overview.stats, overview.flows) = match &overview.interface {
+            display.live.interface = runtime.block_on(NetworkInterface::read(handle, name)).ok();
+            let (stats, flows) = match &display.live.interface {
                 Some(interface) if Some(interface.index) == index => {
                     let (stats, flows) = read_stats()?;
                     let flows = flow_collector.sample(
@@ -186,17 +297,18 @@ fn run_loop(
                 }
                 _ => (None, None),
             };
-            overview.history.record(started.elapsed(), overview.stats);
-            redraw |= paused.is_none();
+            display.update(started.elapsed(), stats, flows);
+            redraw |= display.paused.is_none();
         }
 
         if redraw {
-            let (display, elapsed) = match &paused {
-                Some((display, elapsed)) => (display, *elapsed),
-                None => (&overview, started.elapsed()),
+            let paused = display.paused.is_some();
+            let elapsed = match display.paused {
+                Some((_, elapsed)) => elapsed,
+                None => started.elapsed(),
             };
             terminal
-                .draw(|frame| render(frame, name, elapsed, display, &mut nav, paused.is_some()))?;
+                .draw(|frame| render(frame, name, elapsed, display.shown(), &mut nav, paused))?;
             redraw = false;
         }
 
@@ -207,20 +319,18 @@ fn run_loop(
         match event::read()? {
             Event::Resize(..) => redraw = true,
             Event::Key(key) if key.kind != KeyEventKind::Release => match key.code {
-                KeyCode::Esc if nav.help => {
-                    nav.help = false;
+                KeyCode::Esc if key.kind == KeyEventKind::Press => {
+                    if !display.back(&mut nav) {
+                        return Ok(());
+                    }
                     redraw = true;
                 }
-                KeyCode::Char('q' | 'Q') | KeyCode::Esc => return Ok(()),
+                KeyCode::Char('q' | 'Q') => return Ok(()),
                 KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     return Ok(());
                 }
                 KeyCode::Char('p' | 'P') if key.kind == KeyEventKind::Press => {
-                    paused = if paused.is_some() {
-                        None
-                    } else {
-                        Some((overview.clone(), started.elapsed()))
-                    };
+                    display.toggle_pause(started.elapsed());
                     redraw = true;
                 }
                 KeyCode::Char('r' | 'R')
@@ -238,14 +348,7 @@ fn run_loop(
                         now,
                         flows::monotonic_now()?,
                     );
-                    overview.flows = overview.stats.and(flows.clone());
-                    overview.stats = overview.stats.map(|_| Snapshot::default());
-                    overview.history = TrafficHistory::default();
-                    if let Some((display, _)) = &mut paused {
-                        display.flows = display.stats.and(flows);
-                        display.stats = display.stats.map(|_| Snapshot::default());
-                        display.history = TrafficHistory::default();
-                    }
+                    display.reset(flows);
                     next_refresh = now + REFRESH_INTERVAL;
                     redraw = true;
                 }
@@ -261,32 +364,29 @@ fn run_loop(
                     redraw = true;
                 }
                 KeyCode::Char('g' | 'G')
-                    if !nav.help && nav.tab == Tab::Flows && key.kind == KeyEventKind::Press =>
+                    if nav.flow_list_open(&display) && key.kind == KeyEventKind::Press =>
                 {
-                    nav.group = nav.group.next();
-                    nav.flow_scroll = 0;
+                    nav.flows.next_group();
                     redraw = true;
                 }
                 KeyCode::Char('a' | 'A')
-                    if !nav.help
-                        && nav.tab == Tab::Flows
+                    if nav.flow_list_open(&display)
                         && key.kind == KeyEventKind::Press
                         && !key
                             .modifiers
                             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
                 {
-                    nav.show_inactive = !nav.show_inactive;
-                    nav.flow_scroll = 0;
+                    nav.flows.toggle_inactive();
                     redraw = true;
                 }
-                KeyCode::Up => {
-                    let active_scroll = nav.scroll();
-                    *active_scroll = active_scroll.saturating_sub(1);
+                KeyCode::Enter
+                    if nav.flow_list_open(&display) && key.kind == KeyEventKind::Press =>
+                {
+                    display.enter(&mut nav);
                     redraw = true;
                 }
-                KeyCode::Down => {
-                    let active_scroll = nav.scroll();
-                    *active_scroll = active_scroll.saturating_add(1);
+                KeyCode::Up | KeyCode::Down => {
+                    display.arrow(&mut nav, key.code == KeyCode::Down);
                     redraw = true;
                 }
                 _ => {}
@@ -325,7 +425,10 @@ fn render(
         fields.extend(protocols::lines(overview.stats, width));
         Some(fields)
     } else {
-        None
+        overview
+            .inspector
+            .as_ref()
+            .map(|inspector| inspector.lines(width))
     };
     // In a narrow terminal, Flows can use two lines for controls and three for a flow.
     let body_rows = fields.as_ref().map_or(6, |fields| {
@@ -356,14 +459,7 @@ fn render(
     frame.render_widget(Paragraph::new(footer), shortcuts);
 
     let Some(mut fields) = fields else {
-        flows::render(
-            frame,
-            body,
-            overview.flows.as_deref(),
-            nav.group,
-            nav.show_inactive,
-            &mut nav.flow_scroll,
-        );
+        flows::render(frame, body, overview.flows.as_deref(), &mut nav.flows);
         return;
     };
 
@@ -375,7 +471,13 @@ fn render(
         }
         true
     });
-    let scroll = nav.scroll();
+    let scroll = if nav.help {
+        &mut nav.help_scroll
+    } else if nav.tab == Tab::Overview {
+        &mut nav.overview_scroll
+    } else {
+        &mut nav.inspector_scroll
+    };
     *scroll =
         usize::from(*scroll).min(fields.len().saturating_sub(usize::from(body.height))) as u16;
     frame.render_widget(Paragraph::new(fields).scroll((*scroll, 0)), body);
@@ -405,8 +507,10 @@ fn help_lines() -> Vec<Line<'static>> {
         Line::from("[Tab] or [←] [→] Switch tabs"),
         Line::from("[G] Change the grouping in Flows"),
         Line::from("[A] Show or hide inactive flows"),
+        Line::from("[Enter] Select or open a flow"),
+        Line::from("[Esc] Go back, or quit from a tab"),
         Line::from("[?] or [Esc] Close help"),
-        Line::from("[↑] [↓] Scroll"),
+        Line::from("[↑] [↓] Select a flow or scroll"),
         Line::default(),
         Line::from("SHARE is the percentage of all packets"),
         Line::from("in the latest sample."),
@@ -572,6 +676,7 @@ mod tests {
             history: TrafficHistory::default(),
             flows: Some(Rc::default()),
             flow_activity: ActivityLimits::new(5, 30)?,
+            inspector: None,
         };
         let mut terminal = Terminal::new(TestBackend::new(64, 14))?;
         let mut nav = Navigation::default();
@@ -751,6 +856,7 @@ mod tests {
             history: TrafficHistory::default(),
             flows,
             flow_activity,
+            inspector: None,
         };
         let mut terminal = Terminal::new(TestBackend::new(80, 16))?;
         let mut nav = Navigation::default();
@@ -791,10 +897,10 @@ mod tests {
                     .iter()
                     .all(|field| line.contains(field))
             }));
-            nav.group = nav.group.next();
+            nav.flows.next_group();
         }
         assert!(terminal.backend().to_string().contains("192.0.2.1:443"));
-        nav.show_inactive = true;
+        nav.flows.toggle_inactive();
         terminal.draw(|frame| {
             render(
                 frame,
@@ -822,5 +928,204 @@ mod tests {
         assert!(current.to_string().contains("— pps"));
         assert!(total.to_string().contains("— GiB"));
         assert!(total.to_string().contains("— packets"));
+    }
+
+    const SECOND: u64 = 1_000_000_000;
+
+    /// Feeds samples with one flow per `(port, first_seen, packets)`, using 1000-byte packets.
+    struct FlowFeed {
+        collector: FlowCollector,
+        display: Display,
+        nav: Navigation,
+    }
+
+    impl FlowFeed {
+        fn new() -> Result<Self> {
+            let started = Instant::now();
+            let flow_activity = ActivityLimits::new(5, 30)?;
+            let mut nav = Navigation::default();
+            nav.toggle_tab();
+            nav.flows.next_group();
+            nav.flows.next_group();
+            Ok(Self {
+                collector: FlowCollector::new(started, flow_activity),
+                display: Display {
+                    live: Overview {
+                        started,
+                        interface: None,
+                        stats: Some(Snapshot::default()),
+                        history: TrafficHistory::default(),
+                        flows: None,
+                        flow_activity,
+                        inspector: None,
+                    },
+                    paused: None,
+                },
+                nav,
+            })
+        }
+
+        fn counters(second: u64, flows: &[(u16, u64, u64)]) -> FlowCounters {
+            flows
+                .iter()
+                .map(|&(port, first_seen, packets)| {
+                    (
+                        crate::firewall::FlowKey {
+                            source: std::net::SocketAddrV4::new([10, 0, 0, 1].into(), port),
+                            destination: std::net::SocketAddrV4::new([192, 0, 2, 1].into(), 443),
+                            protocol: 6,
+                        },
+                        crate::bpf::types::skarn_flow_stats {
+                            packets,
+                            bytes: packets * 1000,
+                            first_seen: first_seen * SECOND,
+                            last_seen: second * SECOND,
+                        },
+                    )
+                })
+                .collect()
+        }
+
+        fn sample(&mut self, second: u64, flows: &[(u16, u64, u64)]) {
+            let time = Duration::from_secs(second);
+            let now = self.display.live.started + time;
+            let flows = self
+                .collector
+                .sample(Some(Self::counters(second, flows)), 0, now, time);
+            self.display.update(time, Some(Snapshot::default()), flows);
+        }
+
+        fn screen(&mut self, width: u16, height: u16) -> Result<Terminal<TestBackend>> {
+            let mut terminal = Terminal::new(TestBackend::new(width, height))?;
+            terminal.draw(|frame| {
+                render(
+                    frame,
+                    "eth0",
+                    Duration::from_secs(9),
+                    self.display.shown(),
+                    &mut self.nav,
+                    self.display.paused.is_some(),
+                )
+            })?;
+            Ok(terminal)
+        }
+
+        fn text(&mut self) -> Result<String> {
+            Ok(self.screen(80, 24)?.backend().to_string())
+        }
+
+        fn highlighted(&mut self) -> Result<String> {
+            let terminal = self.screen(80, 24)?;
+            Ok(terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .filter(|cell| cell.modifier.contains(ratatui::style::Modifier::REVERSED))
+                .map(|cell| cell.symbol())
+                .collect())
+        }
+    }
+
+    #[test]
+    fn selection_follows_a_flow_when_the_list_changes() -> Result<()> {
+        let mut feed = FlowFeed::new()?;
+        feed.sample(1, &[(1001, 1, 30), (1002, 1, 20), (1003, 1, 10)]);
+        assert!(feed.highlighted()?.is_empty());
+
+        // The first Enter only selects, so a reordered list cannot open an unseen flow.
+        feed.display.enter(&mut feed.nav);
+        assert!(feed.display.live.inspector.is_none());
+        assert!(feed.highlighted()?.contains(":1001"));
+        feed.display.arrow(&mut feed.nav, true);
+        assert!(feed.highlighted()?.contains(":1002"));
+
+        feed.sample(2, &[(1001, 1, 31), (1002, 1, 20), (1003, 1, 90)]);
+        assert!(feed.highlighted()?.contains(":1002"));
+
+        // 1002 was last in the list, so the new last row takes the selection.
+        feed.sample(3, &[(1001, 1, 32), (1003, 1, 190)]);
+        assert!(feed.highlighted()?.contains(":1001"));
+
+        feed.display.arrow(&mut feed.nav, false);
+        assert!(feed.highlighted()?.contains(":1003"));
+        feed.display.arrow(&mut feed.nav, false);
+        assert!(feed.highlighted()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn inspector_follows_eviction_recreation_and_missing_samples() -> Result<()> {
+        let mut feed = FlowFeed::new()?;
+        feed.sample(1, &[(1001, 1, 1000)]);
+        feed.display.enter(&mut feed.nav);
+        feed.display.enter(&mut feed.nav);
+        feed.sample(2, &[(1001, 1, 3000)]);
+        let screen = feed.text()?;
+        for value in [
+            "TCP 10.0.0.1:1001 → 192.0.2.1:443  ACTIVE",
+            "Packets      3000",
+            "2.86 MiB",
+            "1000 B",
+            "Current   16.00 Mbps  2000 pps",
+            "Average   24.00 Mbps  3000 pps",
+            "Share     100.0%",
+        ] {
+            assert!(screen.contains(value), "{value} missing in\n{screen}");
+        }
+
+        feed.sample(4, &[(2000, 3, 5)]);
+        let screen = feed.text()?;
+        assert!(screen.contains("EVICTED") && screen.contains("Packets      3000"));
+        assert!(screen.contains("Last seen    2s ago") && screen.contains("Current   —"));
+
+        feed.sample(5, &[(1001, 5, 7)]);
+        let screen = feed.text()?;
+        assert!(screen.contains("ACTIVE") && screen.contains("Packets      7 "));
+        assert!(screen.contains("First seen   0s ago"));
+
+        feed.display.update(Duration::from_secs(6), None, None);
+        let screen = feed.text()?;
+        assert!(screen.contains("UNAVAILABLE") && screen.contains("Packets      7 "));
+        Ok(())
+    }
+
+    #[test]
+    fn pause_and_escape_apply_to_the_inspector() -> Result<()> {
+        let mut feed = FlowFeed::new()?;
+        feed.sample(1, &[(1001, 1, 1000)]);
+        feed.display.enter(&mut feed.nav);
+        feed.display.toggle_pause(Duration::from_secs(1));
+        feed.sample(2, &[(1001, 1, 3000)]);
+        feed.display.enter(&mut feed.nav);
+        assert!(feed.text()?.contains("Packets      1000"));
+        feed.display.toggle_pause(Duration::from_secs(2));
+        assert!(feed.text()?.contains("Packets      3000"));
+
+        feed.nav.help = true;
+        assert!(feed.display.back(&mut feed.nav));
+        assert!(feed.display.live.inspector.is_some());
+        assert!(feed.display.back(&mut feed.nav));
+        assert!(feed.highlighted()?.contains(":1001"));
+        assert!(!feed.display.back(&mut feed.nav));
+        Ok(())
+    }
+
+    #[test]
+    fn inspector_fits_a_narrow_terminal() -> Result<()> {
+        let mut feed = FlowFeed::new()?;
+        feed.sample(1, &[(1001, 1, 1000)]);
+        feed.display.enter(&mut feed.nav);
+        feed.display.enter(&mut feed.nav);
+        let screen = feed.screen(40, 24)?.backend().to_string();
+        for value in [
+            "TCP 10.0.0.1:1001",
+            "→ 192.0.2.1:443",
+            "[Esc] Back",
+            "1000 pps",
+        ] {
+            assert!(screen.contains(value), "{value} missing in\n{screen}");
+        }
+        Ok(())
     }
 }

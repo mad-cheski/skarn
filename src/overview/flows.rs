@@ -18,12 +18,13 @@ use ratatui::{
 };
 
 use crate::{
+    bpf::types::skarn_flow_stats,
     firewall::{FlowCounters, FlowKey, TrafficStats},
-    metrics::{calculate_rate, counter_delta, packet_share},
+    metrics::{TrafficRate, calculate_rate, counter_delta, packet_share},
 };
 
 #[derive(Clone, Copy, Default)]
-pub(super) enum Group {
+enum Group {
     #[default]
     Source,
     Destination,
@@ -31,7 +32,7 @@ pub(super) enum Group {
 }
 
 impl Group {
-    pub(super) fn next(self) -> Self {
+    fn next(self) -> Self {
         match self {
             Self::Source => Self::Destination,
             Self::Destination => Self::Flow,
@@ -77,14 +78,14 @@ pub(super) fn monotonic_now() -> Result<Duration> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Activity {
+pub(super) enum Activity {
     Inactive,
     Idle,
     Active,
 }
 
 impl Activity {
-    fn label(self) -> &'static str {
+    pub(super) fn label(self) -> &'static str {
         match self {
             Self::Inactive => "INACTIVE",
             Self::Idle => "IDLE",
@@ -158,6 +159,7 @@ impl FlowCollector {
                 tracked_packets = tracked_packets.saturating_add(delta.packets);
                 FlowEntry {
                     key,
+                    counters: *current,
                     traffic: delta,
                     activity: self.activity.classify(monotonic_now, current.last_seen),
                 }
@@ -171,6 +173,7 @@ impl FlowCollector {
         self.total_packets = total_packets;
         self.sampled_at = now;
         Some(Rc::new(FlowSample {
+            sampled_at: monotonic_now,
             elapsed,
             interval_packets,
             entries,
@@ -181,6 +184,7 @@ impl FlowCollector {
 
 #[derive(Default)]
 pub(super) struct FlowSample {
+    sampled_at: Duration,
     elapsed: Duration,
     interval_packets: u64,
     entries: Vec<FlowEntry>,
@@ -189,11 +193,23 @@ pub(super) struct FlowSample {
 
 struct FlowEntry {
     key: FlowKey,
+    counters: skarn_flow_stats,
     traffic: TrafficStats,
     activity: Activity,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy)]
+pub(super) struct FlowDetail {
+    pub(super) key: FlowKey,
+    pub(super) counters: skarn_flow_stats,
+    pub(super) rate: TrafficRate,
+    pub(super) share: f64,
+    pub(super) activity: Activity,
+    /// Monotonic time of the sample, comparable with the counter timestamps.
+    pub(super) sampled_at: Duration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Label {
     Address(Ipv4Addr),
     Flow(FlowKey),
@@ -207,6 +223,22 @@ struct FlowRow {
 }
 
 impl FlowSample {
+    pub(super) fn sampled_at(&self) -> Duration {
+        self.sampled_at
+    }
+
+    pub(super) fn detail(&self, key: FlowKey) -> Option<FlowDetail> {
+        let entry = self.entries.iter().find(|entry| entry.key == key)?;
+        Some(FlowDetail {
+            key,
+            counters: entry.counters,
+            rate: calculate_rate(entry.traffic, self.elapsed),
+            share: packet_share(entry.traffic.packets, self.interval_packets),
+            activity: entry.activity,
+            sampled_at: self.sampled_at,
+        })
+    }
+
     fn rows(&self, group: Group, show_inactive: bool) -> &[FlowRow] {
         self.rows[usize::from(show_inactive)][group as usize].get_or_init(|| {
             let entries = self
@@ -256,14 +288,90 @@ impl FlowSample {
     }
 }
 
+/// The selection follows the flow or address, not its row, because every sample reorders the list.
+#[derive(Default)]
+pub(super) struct FlowList {
+    group: Group,
+    show_inactive: bool,
+    selected: Option<Label>,
+    /// Last row of the selection. Its new occupant is selected if the entry disappears.
+    position: usize,
+    offset: usize,
+}
+
+impl FlowList {
+    pub(super) fn next_group(&mut self) {
+        self.group = self.group.next();
+        self.selected = None;
+    }
+
+    pub(super) fn toggle_inactive(&mut self) {
+        self.show_inactive = !self.show_inactive;
+    }
+
+    /// Moving up from the first row clears the selection and returns to the top.
+    pub(super) fn select_previous(&mut self, sample: &FlowSample) {
+        let rows = sample.rows(self.group, self.show_inactive);
+        let row = self.locate(rows).and_then(|row| row.checked_sub(1));
+        self.select(rows, row);
+    }
+
+    pub(super) fn select_next(&mut self, sample: &FlowSample) {
+        let rows = sample.rows(self.group, self.show_inactive);
+        let row = self
+            .locate(rows)
+            .map_or(0, |row| (row + 1).min(rows.len() - 1));
+        self.select(rows, Some(row));
+    }
+
+    /// Returns the flow to inspect. Without a selection, selects the first row instead.
+    pub(super) fn enter(&mut self, sample: &FlowSample) -> Option<FlowKey> {
+        let rows = sample.rows(self.group, self.show_inactive);
+        let Some(row) = self.locate(rows) else {
+            self.select(rows, Some(0));
+            return None;
+        };
+        match rows[row].label {
+            Label::Flow(key) => Some(key),
+            Label::Address(_) => None,
+        }
+    }
+
+    fn select(&mut self, rows: &[FlowRow], row: Option<usize>) {
+        self.position = row.unwrap_or(0);
+        self.selected = row.and_then(|row| rows.get(row)).map(|row| row.label);
+    }
+
+    fn locate(&mut self, rows: &[FlowRow]) -> Option<usize> {
+        let selected = self.selected?;
+        let last = rows.len().checked_sub(1)?;
+        let row = rows
+            .iter()
+            .position(|row| row.label == selected)
+            .unwrap_or(self.position.min(last));
+        self.select(rows, Some(row));
+        Some(row)
+    }
+
+    fn scroll_to(&mut self, selected: Option<usize>, rows: usize, visible: usize) {
+        let visible = visible.max(1);
+        self.offset = match selected {
+            Some(row) => self
+                .offset
+                .min(rows.saturating_sub(visible))
+                .clamp((row + 1).saturating_sub(visible), row),
+            None => 0,
+        };
+    }
+}
+
 pub(super) fn render(
     frame: &mut Frame,
     area: Rect,
     sample: Option<&FlowSample>,
-    group: Group,
-    show_inactive: bool,
-    scroll: &mut u16,
+    list: &mut FlowList,
 ) {
+    let (group, show_inactive) = (list.group, list.show_inactive);
     let mut spans = vec!["[G] Group by  ".dim()];
     for (index, label) in ["Source", "Destination", "Flow"].into_iter().enumerate() {
         spans.push(super::option_label(label, group as usize == index));
@@ -273,8 +381,13 @@ pub(super) fn render(
         "[A] Hide inactive"
     } else {
         "[A] Show inactive"
-    }
-    .dim();
+    };
+    let enter = if list.selected.is_some() {
+        "[Enter] Open"
+    } else {
+        "[Enter] Select"
+    };
+    let toggle = format!("{toggle}  {enter}").dim();
     let mut grouping = Line::from(spans);
     let controls = if grouping.width() + toggle.width() <= usize::from(area.width) {
         grouping.spans.push(toggle);
@@ -323,7 +436,8 @@ pub(super) fn render(
     let height = label_height + u16::from(!state_column);
     let rows = sample.rows(group, show_inactive);
     let visible = usize::from(body.height.saturating_sub(1) / height);
-    *scroll = usize::from(*scroll).min(rows.len().saturating_sub(visible.max(1))) as u16;
+    let selected = list.locate(rows);
+    list.scroll_to(selected, rows.len(), visible);
     let header = Row::new(
         [
             Cell::from(title),
@@ -338,9 +452,10 @@ pub(super) fn render(
     .bold();
     let table = Table::new(
         rows.iter()
-            .skip(usize::from(*scroll))
+            .enumerate()
+            .skip(list.offset)
             .take(visible)
-            .map(|row| {
+            .map(|(index, row)| {
                 let traffic = calculate_rate(row.traffic, sample.elapsed);
                 let share = packet_share(row.traffic.packets, sample.interval_packets);
                 let mut label = label_text(row.label, label_height);
@@ -359,10 +474,15 @@ pub(super) fn render(
                     .chain(state_column.then(|| right(row.activity.label()))),
                 )
                 .height(height);
-                if row.activity == Activity::Active {
+                let display = if row.activity == Activity::Active {
                     display
                 } else {
                     display.dim()
+                };
+                if selected == Some(index) {
+                    display.reversed()
+                } else {
+                    display
                 }
             }),
         std::iter::once(label_width)
@@ -396,11 +516,7 @@ fn label_text(label: Label, height: u16) -> Text<'static> {
             destination,
             protocol,
         }) => {
-            let protocol = match protocol {
-                6 => "TCP",
-                17 => "UDP",
-                _ => "IP",
-            };
+            let protocol = protocol_name(protocol);
             if height == 1 {
                 format!("{source} → {destination} {protocol}").into()
             } else {
@@ -413,6 +529,14 @@ fn label_text(label: Label, height: u16) -> Text<'static> {
     }
 }
 
+pub(super) fn protocol_name(protocol: u8) -> &'static str {
+    match protocol {
+        6 => "TCP",
+        17 => "UDP",
+        _ => "IP",
+    }
+}
+
 fn right(value: impl Into<String>) -> Cell<'static> {
     Cell::from(Line::raw(value.into()).right_aligned())
 }
@@ -422,7 +546,6 @@ mod tests {
     use std::net::SocketAddrV4;
 
     use super::*;
-    use crate::bpf::types::skarn_flow_stats;
 
     fn key(source: u8, port: u16, destination: u8, protocol: u8) -> FlowKey {
         FlowKey {
@@ -622,5 +745,23 @@ mod tests {
             all.iter()
                 .all(|row| row.activity == Activity::Inactive && row.traffic.packets == 0)
         );
+    }
+
+    #[test]
+    fn scrolls_to_the_selection_and_fills_the_list_after_it_shrinks() {
+        let mut list = FlowList::default();
+        list.scroll_to(Some(9), 10, 4);
+        assert_eq!(list.offset, 6);
+        list.scroll_to(Some(7), 10, 4);
+        assert_eq!(list.offset, 6);
+        list.scroll_to(Some(2), 10, 4);
+        assert_eq!(list.offset, 2);
+        list.scroll_to(Some(9), 10, 4);
+        list.scroll_to(Some(4), 5, 4);
+        assert_eq!(list.offset, 1);
+        list.scroll_to(Some(1), 5, 0);
+        assert_eq!(list.offset, 1);
+        list.scroll_to(None, 10, 4);
+        assert_eq!(list.offset, 0);
     }
 }
