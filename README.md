@@ -54,7 +54,7 @@ An XDP program counts each packet, updates its flow, and lets it pass. Skarn rea
 
 The kernel keeps up to 65,536 flows for each IP version and replaces the least recently used ones when it runs out of space. The interface totals are counted separately, so they stay correct.
 
-**Current limits:** only incoming traffic is visible, and VLAN-tagged frames count only toward the totals.
+**Current limits:** only incoming traffic is visible, and flows are not separated by VLAN.
 
 ## Development
 

@@ -18,7 +18,7 @@ const STATE_BYTES: usize = 72;
 const RECORD_HEADER_BYTES: usize = 16;
 const ETHERNET_BYTES: usize = 14;
 /// Must match `CAPTURE_BYTES` in `bpf/include/maps/capture.h`.
-pub(crate) const CAPTURE_BYTES: usize = 134;
+pub(crate) const CAPTURE_BYTES: usize = 142;
 /// More records than the ring holds, so one read cannot chase a fast sender forever.
 const RECORDS_PER_READ: usize = 8192;
 
@@ -38,7 +38,7 @@ pub(crate) struct Packet {
 }
 
 impl Packet {
-    /// The Ethernet, IP and transport headers, without any payload.
+    /// The Ethernet, VLAN, IP and transport headers, without any payload.
     pub(crate) fn headers(&self) -> &[u8] {
         &self.headers[..self.headers_length]
     }
@@ -198,8 +198,18 @@ fn parse_record(record: &[u8]) -> Option<(FlowKey, Packet)> {
     let captured = u32::from_ne_bytes(*record.get(12..)?.first_chunk()?) as usize;
     let frame = record.get(RECORD_HEADER_BYTES..)?.get(..captured)?;
 
-    let ip = frame.get(ETHERNET_BYTES..)?;
-    let header = match word(frame, 12)? {
+    let mut ether_type = word(frame, 12)?;
+    let mut link_bytes = ETHERNET_BYTES;
+    // The BPF program also skips at most two VLAN tags.
+    for _ in 0..2 {
+        if !matches!(ether_type, 0x8100 | 0x88a8) {
+            break;
+        }
+        ether_type = word(frame, link_bytes + 2)?;
+        link_bytes += 4;
+    }
+    let ip = frame.get(link_bytes..)?;
+    let header = match ether_type {
         0x0800 => parse_ipv4(ip)?,
         0x86dd => parse_ipv6(ip)?,
         _ => return None,
@@ -222,7 +232,7 @@ fn parse_record(record: &[u8]) -> Option<(FlowKey, Packet)> {
         _ => return None,
     };
 
-    let headers_length = ETHERNET_BYTES + header.length + transport_bytes;
+    let headers_length = link_bytes + header.length + transport_bytes;
     let mut headers = [0; CAPTURE_BYTES];
     headers
         .get_mut(..headers_length)?
@@ -444,12 +454,22 @@ mod tests {
         frame
     }
 
+    /// Adds VLAN tags to a frame, outermost first.
+    fn tagged(mut frame: Vec<u8>, tags: &[u16]) -> Vec<u8> {
+        let tags = tags.iter().flat_map(|tag| {
+            let [high, low] = tag.to_be_bytes();
+            [high, low, 0, 42]
+        });
+        frame.splice(12..12, tags);
+        frame
+    }
+
     fn record(frame: &[u8], captured: usize) -> Vec<u8> {
         let mut record = 5_000_000_000u64.to_ne_bytes().to_vec();
         record.extend((frame.len() as u32).to_ne_bytes());
         record.extend((captured as u32).to_ne_bytes());
         record.extend(&frame[..captured]);
-        record.resize(152, 0xff);
+        record.resize(160, 0xff);
         record
     }
 
@@ -481,7 +501,7 @@ mod tests {
     #[test]
     fn parses_headers_with_options_from_a_truncated_frame() {
         let tcp = flow(1001, 6);
-        let bytes = record(&frame(tcp, 1000), 134);
+        let bytes = record(&frame(tcp, 1000), CAPTURE_BYTES);
         assert_eq!(parse_record(&bytes), Some((tcp, expected(tcp, 1070, 1000))));
 
         let udp = flow(1002, 17);
@@ -495,7 +515,7 @@ mod tests {
         for extension in [0, 16] {
             let frame = frame_v6(tcp, extension, 1000);
             let headers = 14 + 40 + extension + 32;
-            let (flow, packet) = parse_record(&record(&frame, 134)).unwrap();
+            let (flow, packet) = parse_record(&record(&frame, CAPTURE_BYTES)).unwrap();
             assert_eq!(flow, tcp);
             assert_eq!(packet.headers(), &frame[..headers]);
             assert_eq!((packet.payload, packet.ttl), (1000, 63));
@@ -508,7 +528,30 @@ mod tests {
             assert_eq!(packet.tcp.unwrap().sequence, 0x0102_0304);
         }
         // The TCP header starts beyond the captured bytes.
-        assert!(parse_record(&record(&frame_v6(tcp, 104, 0), 134)).is_none());
+        assert!(parse_record(&record(&frame_v6(tcp, 104, 0), CAPTURE_BYTES)).is_none());
+    }
+
+    #[test]
+    fn parses_headers_after_vlan_tags() {
+        for tags in [&[0x8100][..], &[0x88a8, 0x8100]] {
+            let link = 14 + 4 * tags.len();
+            for (key, frame, headers) in [
+                (flow(1001, 6), frame(flow(1001, 6), 1000), link + 24 + 32),
+                (
+                    flow_v6(1001, 17),
+                    frame_v6(flow_v6(1001, 17), 0, 1000),
+                    link + 40 + 8,
+                ),
+            ] {
+                let frame = tagged(frame, tags);
+                let (flow, packet) = parse_record(&record(&frame, CAPTURE_BYTES)).unwrap();
+                assert_eq!(flow, key);
+                assert_eq!(packet.headers(), &frame[..headers]);
+                assert_eq!(packet.payload, 1000);
+            }
+        }
+        let frame = tagged(frame(flow(1001, 6), 0), &[0x8100; 3]);
+        assert!(parse_record(&record(&frame, frame.len())).is_none());
     }
 
     #[test]
@@ -635,6 +678,53 @@ mod tests {
         );
         assert_eq!((flows[&udp].packets, flows[&udp].bytes), (1, 67));
         assert_eq!(flows[&v4].packets, 2);
+        Ok(())
+    }
+    #[test]
+    #[ignore = "requires root to load the BPF program"]
+    fn kernel_reads_frames_with_vlan_tags() -> Result<()> {
+        let mut object = MaybeUninit::uninit();
+        let monitor = Monitor::load(&mut object)?;
+        let mut capture = monitor.capture()?;
+        let mut reader = monitor.flow_reader()?;
+        let counter = monitor.traffic_counter()?;
+        let send = |frame: &[u8]| {
+            let input = ProgramInput {
+                data_in: Some(frame),
+                ..ProgramInput::default()
+            };
+            monitor.skel.progs.default_xdp.test_run(input).map(|_| ())
+        };
+
+        let (v4, v6) = (flow(1001, 6), flow_v6(1001, 17));
+        capture.select(Some(v4))?;
+        for tags in [&[][..], &[0x8100], &[0x88a8, 0x8100]] {
+            send(&tagged(frame(v4, 1000), tags))?;
+            send(&tagged(frame_v6(v6, 0, 1000), tags))?;
+        }
+        let (packets, missed) = capture.read()?;
+        assert_eq!(missed, 0);
+        let sizes: Vec<_> = packets
+            .iter()
+            .map(|p| (p.length, p.headers().len(), p.payload))
+            .collect();
+        assert_eq!(
+            sizes,
+            [(1070, 70, 1000), (1074, 74, 1000), (1078, 78, 1000)]
+        );
+
+        // Too many tags, and a frame that ends inside a tag.
+        send(&tagged(frame(v4, 0), &[0x8100; 3]))?;
+        send(&tagged(frame(v4, 0), &[0x8100, 0x8100])[..20])?;
+
+        let flows = reader.read()?;
+        assert_eq!(flows.len(), 2);
+        assert_eq!((flows[&v4].packets, flows[&v6].packets), (3, 3));
+        let stats = counter.read()?;
+        assert_eq!(
+            (stats.total.packets, stats.tcp.packets, stats.udp.packets),
+            (8, 3, 3)
+        );
         Ok(())
     }
 }

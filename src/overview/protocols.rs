@@ -3,7 +3,7 @@ use ratatui::{style::Stylize, text::Line};
 use super::{UNAVAILABLE, theme};
 use crate::metrics::{ProtocolRate, Snapshot};
 
-pub(super) fn lines(stats: Option<Snapshot>, width: usize) -> [Line<'static>; 4] {
+pub(super) fn lines(stats: Option<Snapshot>, width: usize) -> [Line<'static>; 5] {
     let rate_row = |name: &str, rate: Option<ProtocolRate>| {
         let (pps, bandwidth, share) = match rate {
             Some(rate) => (
@@ -24,6 +24,7 @@ pub(super) fn lines(stats: Option<Snapshot>, width: usize) -> [Line<'static>; 4]
         rate_row("TCP", stats.map(|stats| stats.protocols.tcp)),
         rate_row("UDP", stats.map(|stats| stats.protocols.udp)),
         rate_row("ICMP", stats.map(|stats| stats.protocols.icmp)),
+        rate_row("OTHER", stats.map(|stats| stats.protocols.other)),
     ];
     let [protocol_width, pps_width, bandwidth_width, share_width] = std::array::from_fn(|column| {
         rows.iter()
@@ -34,7 +35,7 @@ pub(super) fn lines(stats: Option<Snapshot>, width: usize) -> [Line<'static>; 4]
     let table_width = protocol_width + pps_width + bandwidth_width + share_width;
     let gap = if table_width + 6 <= width { "  " } else { " " };
 
-    let [header, tcp, udp, icmp] = rows.map(|[protocol, pps, bandwidth, share]| {
+    let [header, tcp, udp, icmp, other] = rows.map(|[protocol, pps, bandwidth, share]| {
         Line::from(vec![
             format!("{protocol:<protocol_width$}{gap}").into(),
             format!("{pps:>pps_width$}{gap}").fg(theme::PACKETS),
@@ -47,5 +48,6 @@ pub(super) fn lines(stats: Option<Snapshot>, width: usize) -> [Line<'static>; 4]
         tcp,
         udp,
         icmp,
+        other,
     ]
 }

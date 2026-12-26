@@ -40,11 +40,12 @@ impl Collector {
         let udp = counter_delta(stats.udp, self.previous.udp);
         let icmp = counter_delta(stats.icmp, self.previous.icmp);
         // A lookup can overlap a packet update on another CPU.
-        let classified = tcp
-            .packets
-            .saturating_add(udp.packets)
-            .saturating_add(icmp.packets);
-        let total_packets = interval.packets.max(classified);
+        let classified = TrafficStats {
+            packets: tcp.packets + udp.packets + icmp.packets,
+            bytes: tcp.bytes + udp.bytes + icmp.bytes,
+        };
+        let other = counter_delta(interval, classified);
+        let total_packets = interval.packets.max(classified.packets);
         let current = calculate_rate(interval, elapsed);
         let average = calculate_rate(
             counter_delta(stats.total, self.initial),
@@ -67,6 +68,7 @@ impl Collector {
                 tcp: protocol_rate(tcp, total_packets, elapsed),
                 udp: protocol_rate(udp, total_packets, elapsed),
                 icmp: protocol_rate(icmp, total_packets, elapsed),
+                other: protocol_rate(other, total_packets, elapsed),
             },
         }
     }
@@ -211,5 +213,8 @@ mod tests {
         assert_eq!(snapshot.protocols.tcp.share, 25.0);
         assert_eq!(snapshot.protocols.udp.share, 30.0);
         assert_eq!(snapshot.protocols.icmp.share, 5.0);
+        assert_eq!(snapshot.protocols.other.share, 40.0);
+        assert_eq!(snapshot.protocols.other.traffic.pps, 8.0);
+        assert_eq!(snapshot.protocols.other.traffic.mbps, 0.4);
     }
 }

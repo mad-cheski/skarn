@@ -1,5 +1,8 @@
-use anyhow::{Context, Result};
-use libbpf_rs::{Link, ProgramMut};
+use std::sync::Mutex;
+
+use anyhow::{Context, Result, anyhow};
+use libbpf_rs::{ErrorKind, Link, PrintLevel, ProgramMut, set_print};
+use nix::unistd::Uid;
 
 /// Observes traffic for `skarn overview` and never drops a packet.
 pub(crate) mod default_xdp {
@@ -16,10 +19,39 @@ const _: () = {
     assert!(std::mem::size_of::<types::skarn_flow_stats>() == 32);
 };
 
+/// Stops collecting warnings after this size. A verifier log is one long message, so it is never cut.
+const LOG_BYTES: usize = 64 * 1024;
+static LOG: Mutex<String> = Mutex::new(String::new());
+
+/// Keeps libbpf warnings for `load_error` instead of printing them over the interface.
+pub(crate) fn collect_log() {
+    set_print(Some((PrintLevel::Warn, |_, message| {
+        if let Ok(mut log) = LOG.lock()
+            && log.len() < LOG_BYTES
+        {
+            log.push_str(&message);
+        }
+    })));
+}
+
+pub(crate) fn load_error(error: libbpf_rs::Error) -> anyhow::Error {
+    if error.kind() == ErrorKind::PermissionDenied && !Uid::effective().is_root() {
+        return anyhow!("Skarn needs root privileges to use XDP. Run it with sudo.");
+    }
+    let log = LOG
+        .lock()
+        .map(|mut log| std::mem::take(&mut *log))
+        .unwrap_or_default();
+    let error = anyhow::Error::from(error);
+    let error = match log.trim() {
+        "" => error,
+        log => error.context(log.to_owned()),
+    };
+    error.context("Failed to load the XDP program")
+}
+
 /// The program stays attached until the link is dropped.
 pub(crate) fn attach_xdp(program: &ProgramMut, ifindex: u32) -> Result<Link> {
-    let ifindex = i32::try_from(ifindex).context("Cant convert ifindex to i32")?;
-    program
-        .attach_xdp(ifindex)
-        .context("Cant attach XDP object")
+    let ifindex = i32::try_from(ifindex).context("Invalid interface index")?;
+    Ok(program.attach_xdp(ifindex)?)
 }

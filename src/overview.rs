@@ -58,9 +58,8 @@ pub(crate) fn run(name: &str, flow_active_secs: u64, flow_idle_secs: u64) -> Res
             Ok::<_, std::io::Error>(handle)
         })
         .context("Failed to open the Netlink socket")?;
-    let index = runtime
-        .block_on(NetworkInterface::read(&handle, name))?
-        .index;
+    let read_interface = || runtime.block_on(NetworkInterface::read(&handle, name));
+    let index = read_interface()?.index;
 
     let shutdown = Arc::new(AtomicBool::new(false));
     let signal = Arc::clone(&shutdown);
@@ -72,10 +71,14 @@ pub(crate) fn run(name: &str, flow_active_secs: u64, flow_idle_secs: u64) -> Res
     let mut flow_reader = monitor.flow_reader()?;
     let capture = monitor.capture()?;
     let started = Instant::now();
-    monitor
-        .attach_at(index)
-        .with_context(|| format!("Failed to attach the overview XDP program to {name}"))?;
-    let interface = runtime.block_on(NetworkInterface::read(&handle, name))?;
+    if let Err(error) = monitor.attach_at(index) {
+        ensure!(
+            !read_interface()?.has_xdp(),
+            "Another XDP program is already attached to {name}. Stop it before running Skarn."
+        );
+        return Err(error.context(format!("Failed to attach the XDP program to {name}")));
+    }
+    let interface = read_interface()?;
     ensure!(
         interface.index == index,
         "Interface {name} changed during XDP attachment"
@@ -104,7 +107,7 @@ pub(crate) fn run(name: &str, flow_active_secs: u64, flow_idle_secs: u64) -> Res
         name,
         &shutdown,
         overview,
-        || runtime.block_on(NetworkInterface::read(&handle, name)).ok(),
+        || read_interface().ok(),
         || {
             let flows = flow_reader.read().ok();
             Ok((counter.read()?, flows))
@@ -650,6 +653,7 @@ fn help_lines() -> Vec<Line<'static>> {
         Line::default(),
         Line::from("SHARE is the percentage of all packets").dim(),
         Line::from("in the latest sample.").dim(),
+        Line::from("OTHER is ARP and any protocol without a row.").dim(),
         Line::from("FLOWS counts entries included by the filter.").dim(),
         Line::from("A flow's peak and graphs start when it is opened.").dim(),
     ]
@@ -710,22 +714,14 @@ fn option_label(label: &'static str, selected: bool) -> Span<'static> {
 }
 
 fn interface_lines(interface: Option<&NetworkInterface>, width: usize) -> Vec<Line<'static>> {
-    let mut lines = vec![Line::from(theme::section("INTERFACE"))];
-
-    let addresses = interface.and_then(|i| i.ipv4_addresses.as_deref());
-    let first_address = match addresses {
-        Some([(ip, prefix), ..]) => format!("{ip}/{prefix}"),
-        Some([]) => "None".to_owned(),
-        None => UNAVAILABLE.to_owned(),
-    };
-    let mtu = interface
-        .and_then(|i| i.mtu)
-        .map_or_else(|| UNAVAILABLE.to_owned(), |mtu| mtu.to_string());
     let state = match interface {
         Some(i) if i.is_up => "UP".fg(theme::GOOD),
         Some(_) => "DOWN".fg(theme::BAD),
         None => UNAVAILABLE.into(),
     };
+    let mtu: Span = interface
+        .and_then(|i| i.mtu)
+        .map_or_else(|| UNAVAILABLE.into(), |mtu| mtu.to_string().into());
     let xdp = match interface.and_then(|i| i.xdp) {
         Some(XdpMode::Native) => "Native".fg(theme::GOOD),
         // Works, but runs after the kernel has allocated the packet buffer.
@@ -735,43 +731,47 @@ fn interface_lines(interface: Option<&NetworkInterface>, width: usize) -> Vec<Li
         Some(XdpMode::Multiple) => "Multiple".fg(theme::WARNING),
         None => UNAVAILABLE.into(),
     };
-
-    let field = |label: &str, value: Span<'static>| vec![format!("{label:<11}").dim(), value];
-    let row = |left: Vec<Span<'static>>, label: &str, value: Span<'static>| {
-        let mut row = Line::from(left);
-        row.push_span(" ".repeat(31_usize.saturating_sub(row.width())));
-        row.push_span(format!("{label:<8}").dim());
-        row.push_span(value);
-        row
+    let heading = Line::from(vec![
+        theme::section("INTERFACE"),
+        "  ".into(),
+        state.clone(),
+        "  MTU ".dim(),
+        mtu.clone(),
+        "  XDP ".dim(),
+        xdp.clone(),
+    ]);
+    let mut lines = if heading.width() <= width {
+        vec![heading]
+    } else {
+        let field = |label: &str, value| Line::from(vec![format!("{label:<11}").dim(), value]);
+        vec![
+            Line::from(theme::section("INTERFACE")),
+            field("State", state),
+            field("MTU", mtu),
+            field("XDP", xdp),
+        ]
     };
-    let address = field("Address", first_address.into());
-    let state = field("State", state);
-    let address_row = row(address.clone(), "MTU", mtu.clone().into());
-    let state_row = row(state.clone(), "XDP", xdp.clone());
-    let columns_fit = address_row.width().max(state_row.width()) <= width;
-    lines.push(if columns_fit {
-        address_row
-    } else {
-        Line::from(address)
-    });
 
-    if let Some([_, rest @ ..]) = addresses {
-        lines.extend(
-            rest.iter()
-                .map(|(ip, prefix)| Line::from(format!("           {ip}/{prefix}"))),
-        );
+    let addresses = match interface.and_then(|i| i.addresses.as_deref()) {
+        Some([]) => vec!["None".to_owned()],
+        Some(addresses) => addresses
+            .iter()
+            .map(|(ip, prefix)| format!("{ip}/{prefix}"))
+            .collect(),
+        None => vec![UNAVAILABLE.to_owned()],
+    };
+    let mut row = Line::from(format!("{:<11}", "Address").dim());
+    for (index, address) in addresses.into_iter().enumerate() {
+        if index > 0 {
+            if row.width() + 2 + address.len() <= width {
+                row.push_span("  ");
+            } else {
+                lines.push(std::mem::replace(&mut row, Line::from(" ".repeat(11))));
+            }
+        }
+        row.push_span(address);
     }
-
-    if columns_fit {
-        lines.push(state_row);
-    } else {
-        lines.extend([
-            Line::from(field("MTU", mtu.into())),
-            Line::from(state),
-            Line::from(field("XDP", xdp)),
-        ]);
-    }
-    lines.push(Line::default());
+    lines.extend([row, Line::default()]);
     lines
 }
 
@@ -851,8 +851,6 @@ fn format_bytes(bytes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::net::Ipv4Addr;
-
     use ratatui::{Terminal, backend::TestBackend};
 
     use super::*;
@@ -862,9 +860,10 @@ mod tests {
     fn updates_ingress_below_the_interface_and_displays_multiple_addresses() -> Result<()> {
         let interface = NetworkInterface {
             index: 2,
-            ipv4_addresses: Some(vec![
-                (Ipv4Addr::new(192, 0, 2, 1), 24),
-                (Ipv4Addr::new(198, 51, 100, 1), 24),
+            addresses: Some(vec![
+                ("192.0.2.1".parse()?, 24),
+                ("2001:db8:65a1:4f2a:8d3c:1f2e:9b7a:c4d1".parse()?, 64),
+                ("fe80::1".parse()?, 64),
             ]),
             mtu: Some(1500),
             is_up: true,
@@ -932,10 +931,11 @@ mod tests {
 
         let second = terminal.backend().to_string();
         assert!(second.contains("eth0 | 00:00:01"));
-        assert!(second.contains("192.0.2.1/24"));
-        assert!(second.contains("198.51.100.1/24"));
-        assert!(second.contains("MTU     1500"));
-        assert!(second.contains("XDP     Native"));
+        assert!(second.contains("INTERFACE  UP  MTU 1500  XDP Native"));
+        // An address moves to the next line when it does not fit.
+        assert!(second.contains("Address    192.0.2.1/24  "));
+        assert!(second.contains("           2001:db8:65a1:4f2a:8d3c:1f2e:9b7a:c4d1/64  "));
+        assert!(second.contains("fe80::1/64"));
         assert!(second.find("INTERFACE").unwrap() < second.find("INGRESS").unwrap());
         for values in [
             ["Current", "8.00 Mbps", "3 pps"],
@@ -986,6 +986,7 @@ mod tests {
         );
         assert!(dashboard.contains("UDP"));
         assert!(dashboard.contains("ICMP"));
+        assert!(dashboard.contains("OTHER"));
         assert!(dashboard.contains("[Overview]      Flows"));
         assert!(dashboard.contains("[Q] Quit  [P] Pause  [R] Reset stats  [?] Help"));
 

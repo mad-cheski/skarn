@@ -1,11 +1,11 @@
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use futures_util::TryStreamExt;
+use nix::errno::Errno;
 use rtnetlink::{
-    Handle,
+    Error, Handle,
     packet_route::{
-        AddressFamily,
         address::AddressAttribute,
         link::{LinkAttribute, LinkFlags, LinkXdp, XdpAttached},
     },
@@ -14,7 +14,7 @@ use rtnetlink::{
 #[derive(Clone)]
 pub(crate) struct NetworkInterface {
     pub(crate) index: u32,
-    pub(crate) ipv4_addresses: Option<Vec<(Ipv4Addr, u8)>>,
+    pub(crate) addresses: Option<Vec<(IpAddr, u8)>>,
     pub(crate) mtu: Option<u32>,
     pub(crate) is_up: bool,
     pub(crate) xdp: Option<XdpMode>,
@@ -30,6 +30,10 @@ pub(crate) enum XdpMode {
 }
 
 impl NetworkInterface {
+    pub(crate) fn has_xdp(&self) -> bool {
+        !matches!(self.xdp, None | Some(XdpMode::Detached))
+    }
+
     pub(crate) async fn read(handle: &Handle, name: &str) -> Result<Self> {
         let link = handle
             .link()
@@ -38,13 +42,25 @@ impl NetworkInterface {
             .execute()
             .try_next()
             .await
+            .or_else(|error| match &error {
+                // The kernel rejects names over 15 bytes with ERANGE.
+                Error::NetlinkError(message)
+                    if [Errno::ENODEV, Errno::ERANGE]
+                        .contains(&Errno::from_raw(-message.raw_code())) =>
+                {
+                    Ok(None)
+                }
+                _ => Err(error),
+            })
             .with_context(|| format!("Failed to query interface {name}"))?
-            .with_context(|| format!("Interface {name} not found"))?;
+            .ok_or_else(|| {
+                anyhow!("Interface {name} not found. Run `ip link` to list the interfaces.")
+            })?;
 
         let index = link.header.index;
         let mut interface = Self {
             index,
-            ipv4_addresses: read_ipv4_addresses(handle, index).await.ok(),
+            addresses: read_addresses(handle, index).await.ok(),
             mtu: None,
             is_up: link.header.flags.contains(LinkFlags::Up),
             xdp: None,
@@ -73,11 +89,13 @@ impl NetworkInterface {
     }
 }
 
-async fn read_ipv4_addresses(handle: &Handle, index: u32) -> Result<Vec<(Ipv4Addr, u8)>> {
-    let mut request = handle.address().get().set_link_index_filter(index);
-    request.message_mut().header.family = AddressFamily::Inet;
-
-    let mut messages = request.execute();
+/// IPv4 comes first, and link-local IPv6 comes last.
+async fn read_addresses(handle: &Handle, index: u32) -> Result<Vec<(IpAddr, u8)>> {
+    let mut messages = handle
+        .address()
+        .get()
+        .set_link_index_filter(index)
+        .execute();
     let mut addresses = Vec::new();
 
     while let Some(message) = messages.try_next().await? {
@@ -85,8 +103,8 @@ async fn read_ipv4_addresses(handle: &Handle, index: u32) -> Result<Vec<(Ipv4Add
         let mut address = None;
         for attribute in message.attributes {
             match attribute {
-                AddressAttribute::Local(IpAddr::V4(ip)) => local = Some(ip),
-                AddressAttribute::Address(IpAddr::V4(ip)) => address = Some(ip),
+                AddressAttribute::Local(ip) => local = Some(ip),
+                AddressAttribute::Address(ip) => address = Some(ip),
                 _ => {}
             }
         }

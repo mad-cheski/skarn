@@ -4,7 +4,7 @@ mod stats;
 
 use std::mem::MaybeUninit;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use libbpf_rs::{
     Link, OpenObject,
     skel::{OpenSkel, SkelBuilder},
@@ -27,11 +27,11 @@ pub(crate) struct Monitor<'obj> {
 
 impl<'obj> Monitor<'obj> {
     pub(crate) fn load(object: &'obj mut MaybeUninit<OpenObject>) -> Result<Self> {
+        bpf::collect_log();
         let skel = default_xdp::DefaultXdpSkelBuilder::default()
             .open(object)
-            .context("Cant open the default XDP program")?
-            .load()
-            .context("Cant load the default XDP program")?;
+            .and_then(|skel| skel.load())
+            .map_err(bpf::load_error)?;
         Ok(Self { _link: None, skel })
     }
 

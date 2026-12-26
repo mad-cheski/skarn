@@ -23,13 +23,13 @@ int default_xdp(struct xdp_md *ctx) {
   // Count every frame even when its flow cannot be tracked.
   struct ingress_stats *stats = stats_record_packet(packet_bytes);
 
-  struct ethhdr *eth = parse_eth(data, data_end);
-  if (!eth)
+  __u16 ether_type;
+  void *network = parse_eth(data, data_end, &ether_type);
+  if (!network)
     return XDP_PASS;
 
-  __u16 ether_type = bpf_ntohs(eth->h_proto);
   if (ether_type == ETH_P_IPV6) {
-    struct ipv6hdr *ip = (void *)(eth + 1);
+    struct ipv6hdr *ip = network;
     void *transport;
     __u32 transport_len = 0;
     __u8 protocol = parse_ipv6(ip, data_end, &transport, &transport_len);
@@ -46,7 +46,7 @@ int default_xdp(struct xdp_md *ctx) {
   if (ether_type != ETH_P_IP)
     return XDP_PASS;
 
-  struct iphdr *iph = parse_ipv4(eth + 1, data_end);
+  struct iphdr *iph = parse_ipv4(network, data_end);
   if (!iph)
     return XDP_PASS;
 

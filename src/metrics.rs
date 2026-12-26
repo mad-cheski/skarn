@@ -19,6 +19,8 @@ pub(crate) struct ProtocolRates {
     pub(crate) tcp: ProtocolRate,
     pub(crate) udp: ProtocolRate,
     pub(crate) icmp: ProtocolRate,
+    /// Every packet that is not TCP, UDP or ICMP, such as ARP.
+    pub(crate) other: ProtocolRate,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
