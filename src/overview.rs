@@ -141,9 +141,9 @@ impl Display {
     ) {
         self.live.stats = stats;
         self.live.flows = flows;
-        self.live.history.record(elapsed, stats);
+        self.live.history.record(elapsed, stats.map(Into::into));
         if let Some(inspector) = &mut self.live.inspector {
-            inspector.observe(self.live.flows.as_deref());
+            inspector.observe(self.live.flows.as_deref(), elapsed);
         }
     }
 
@@ -161,7 +161,7 @@ impl Display {
             overview.stats = overview.stats.map(|_| Snapshot::default());
             overview.history = TrafficHistory::default();
             if let Some(inspector) = &mut overview.inspector {
-                inspector.observe(overview.flows.as_deref());
+                inspector.reset(overview.flows.as_deref());
             }
         }
     }
@@ -181,7 +181,7 @@ impl Display {
         if self.paused.is_some()
             && let Some(inspector) = &mut self.live.inspector
         {
-            inspector.observe(self.live.flows.as_deref());
+            inspector.refresh(self.live.flows.as_deref());
         }
         nav.inspector_scroll = 0;
     }
@@ -196,7 +196,7 @@ impl Display {
             return false;
         }
         if self.live.inspector.is_none() {
-            return false;
+            return nav.flows.close_address();
         }
         self.live.inspector = None;
         if let Some((overview, _)) = &mut self.paused {
@@ -428,7 +428,7 @@ fn render(
         overview
             .inspector
             .as_ref()
-            .map(|inspector| inspector.lines(width))
+            .map(|inspector| inspector.lines(elapsed, width))
     };
     // In a narrow terminal, Flows can use two lines for controls and three for a flow.
     let body_rows = fields.as_ref().map_or(6, |fields| {
@@ -507,7 +507,7 @@ fn help_lines() -> Vec<Line<'static>> {
         Line::from("[Tab] or [←] [→] Switch tabs"),
         Line::from("[G] Change the grouping in Flows"),
         Line::from("[A] Show or hide inactive flows"),
-        Line::from("[Enter] Select or open a flow"),
+        Line::from("[Enter] Select, then open an address or flow"),
         Line::from("[Esc] Go back, or quit from a tab"),
         Line::from("[?] or [Esc] Close help"),
         Line::from("[↑] [↓] Select a flow or scroll"),
@@ -515,6 +515,7 @@ fn help_lines() -> Vec<Line<'static>> {
         Line::from("SHARE is the percentage of all packets"),
         Line::from("in the latest sample."),
         Line::from("FLOWS counts entries included by the filter."),
+        Line::from("A flow's peak and graphs start when it is opened."),
     ]
 }
 
@@ -748,14 +749,7 @@ mod tests {
         for (second, mbps, packets) in [(1, 0.0, 0), (2, 1000.0, 20), (3, 0.0, 4)] {
             overview.history.record(
                 Duration::from_secs(second),
-                Some(Snapshot {
-                    interval_packets: packets,
-                    current: TrafficRate {
-                        mbps,
-                        pps: packets as f64,
-                    },
-                    ..Snapshot::default()
-                }),
+                Some(charts::TrafficSample { mbps, packets }),
             );
         }
         terminal.draw(|frame| {
@@ -1069,7 +1063,10 @@ mod tests {
             "1000 B",
             "Current   16.00 Mbps  2000 pps",
             "Average   24.00 Mbps  3000 pps",
+            "Peak      16.00 Mbps  2000 pps",
             "Share     100.0%",
+            "BANDWIDTH",
+            "20M ┤",
         ] {
             assert!(screen.contains(value), "{value} missing in\n{screen}");
         }
@@ -1083,6 +1080,9 @@ mod tests {
         let screen = feed.text()?;
         assert!(screen.contains("ACTIVE") && screen.contains("Packets      7 "));
         assert!(screen.contains("First seen   0s ago"));
+        // The new instance does not inherit the old peak or graph.
+        assert!(screen.contains("Peak      0.06 Mbps  7 pps"));
+        assert!(!screen.contains("20M ┤"));
 
         feed.display.update(Duration::from_secs(6), None, None);
         let screen = feed.text()?;
@@ -1126,6 +1126,83 @@ mod tests {
         ] {
             assert!(screen.contains(value), "{value} missing in\n{screen}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn reset_clears_the_inspector_peak_but_keeps_the_flow_totals() -> Result<()> {
+        let mut feed = FlowFeed::new()?;
+        feed.sample(1, &[(1001, 1, 1000)]);
+        feed.display.enter(&mut feed.nav);
+        feed.display.enter(&mut feed.nav);
+        feed.sample(2, &[(1001, 1, 3000)]);
+        feed.display.toggle_pause(Duration::from_secs(2));
+
+        let time = Duration::from_secs(3);
+        let flows = feed.collector.reset(
+            Some(FlowFeed::counters(3, &[(1001, 1, 4000)])),
+            0,
+            feed.display.live.started + time,
+            time,
+        );
+        feed.display.reset(flows);
+        for _ in 0..2 {
+            let screen = feed.text()?;
+            assert!(screen.contains("Packets      4000"));
+            assert!(screen.contains("Current   0.00 Mbps  0 pps"));
+            assert!(screen.contains("Peak      0.00 Mbps  0 pps"));
+            assert!(!screen.contains('─') && !screen.contains('█'));
+            feed.display.toggle_pause(time);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn opens_an_address_and_returns_to_it() -> Result<()> {
+        let mut feed = FlowFeed::new()?;
+        feed.nav.flows.next_group();
+        let time = Duration::from_secs(1);
+        let mut counters = FlowFeed::counters(1, &[(1001, 1, 30), (1002, 1, 20)]);
+        let other = crate::firewall::FlowKey {
+            source: "10.0.0.2:5000".parse()?,
+            destination: "192.0.2.1:443".parse()?,
+            protocol: 17,
+        };
+        let stats = *counters.values().next().unwrap();
+        counters.insert(
+            other,
+            crate::bpf::types::skarn_flow_stats { bytes: 1, ..stats },
+        );
+        let now = feed.display.live.started + time;
+        let flows = feed.collector.sample(Some(counters), 0, now, time);
+        feed.display.update(time, Some(Snapshot::default()), flows);
+
+        feed.display.enter(&mut feed.nav);
+        assert!(feed.highlighted()?.contains("10.0.0.1 "));
+        feed.display.enter(&mut feed.nav);
+        let screen = feed.text()?;
+        assert!(screen.contains("SOURCE 10.0.0.1  [Esc] Back"));
+        assert!(screen.contains(":1001") && screen.contains(":1002"));
+        assert!(!screen.contains("10.0.0.2"));
+
+        feed.display.arrow(&mut feed.nav, true);
+        feed.display.arrow(&mut feed.nav, true);
+        feed.display.enter(&mut feed.nav);
+        assert!(feed.text()?.contains("FLOW  TCP 10.0.0.1:1002"));
+
+        assert!(feed.display.back(&mut feed.nav));
+        assert!(feed.highlighted()?.contains(":1002"));
+        assert!(feed.display.back(&mut feed.nav));
+        assert!(feed.highlighted()?.contains("10.0.0.1 "));
+        assert!(feed.text()?.contains("[Source]"));
+
+        // The same filter works from the destination group.
+        feed.nav.flows.next_group();
+        feed.display.enter(&mut feed.nav);
+        feed.display.enter(&mut feed.nav);
+        let screen = feed.text()?;
+        assert!(screen.contains("DESTINATION 192.0.2.1  [Esc] Back"));
+        assert!(screen.contains(":1001") && screen.contains("10.0.0.2:5000"));
         Ok(())
     }
 }

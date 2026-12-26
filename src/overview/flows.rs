@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     cell::OnceCell,
     cmp::Reverse,
     collections::HashMap,
@@ -202,6 +203,7 @@ struct FlowEntry {
 pub(super) struct FlowDetail {
     pub(super) key: FlowKey,
     pub(super) counters: skarn_flow_stats,
+    pub(super) packets: u64,
     pub(super) rate: TrafficRate,
     pub(super) share: f64,
     pub(super) activity: Activity,
@@ -215,6 +217,7 @@ enum Label {
     Flow(FlowKey),
 }
 
+#[derive(Clone, Copy)]
 struct FlowRow {
     label: Label,
     count: usize,
@@ -232,6 +235,7 @@ impl FlowSample {
         Some(FlowDetail {
             key,
             counters: entry.counters,
+            packets: entry.traffic.packets,
             rate: calculate_rate(entry.traffic, self.elapsed),
             share: packet_share(entry.traffic.packets, self.interval_packets),
             activity: entry.activity,
@@ -292,6 +296,8 @@ impl FlowSample {
 #[derive(Default)]
 pub(super) struct FlowList {
     group: Group,
+    /// Limits the list to the flows of an address opened from the current group.
+    address: Option<Ipv4Addr>,
     show_inactive: bool,
     selected: Option<Label>,
     /// Last row of the selection. Its new occupant is selected if the entry disappears.
@@ -302,7 +308,39 @@ pub(super) struct FlowList {
 impl FlowList {
     pub(super) fn next_group(&mut self) {
         self.group = self.group.next();
+        self.address = None;
         self.selected = None;
+    }
+
+    /// Returns from the flows of an address to the grouped list.
+    pub(super) fn close_address(&mut self) -> bool {
+        let Some(ip) = self.address.take() else {
+            return false;
+        };
+        self.selected = Some(Label::Address(ip));
+        true
+    }
+
+    fn visible_group(&self) -> Group {
+        match self.address {
+            Some(_) => Group::Flow,
+            None => self.group,
+        }
+    }
+
+    fn rows<'a>(&self, sample: &'a FlowSample) -> Cow<'a, [FlowRow]> {
+        let rows = sample.rows(self.visible_group(), self.show_inactive);
+        let Some(ip) = self.address else {
+            return Cow::Borrowed(rows);
+        };
+        rows.iter()
+            .filter(|row| match (row.label, self.group) {
+                (Label::Flow(key), Group::Destination) => *key.destination.ip() == ip,
+                (Label::Flow(key), _) => *key.source.ip() == ip,
+                (Label::Address(_), _) => false,
+            })
+            .copied()
+            .collect()
     }
 
     pub(super) fn toggle_inactive(&mut self) {
@@ -311,29 +349,34 @@ impl FlowList {
 
     /// Moving up from the first row clears the selection and returns to the top.
     pub(super) fn select_previous(&mut self, sample: &FlowSample) {
-        let rows = sample.rows(self.group, self.show_inactive);
-        let row = self.locate(rows).and_then(|row| row.checked_sub(1));
-        self.select(rows, row);
+        let rows = self.rows(sample);
+        let row = self.locate(&rows).and_then(|row| row.checked_sub(1));
+        self.select(&rows, row);
     }
 
     pub(super) fn select_next(&mut self, sample: &FlowSample) {
-        let rows = sample.rows(self.group, self.show_inactive);
+        let rows = self.rows(sample);
         let row = self
-            .locate(rows)
+            .locate(&rows)
             .map_or(0, |row| (row + 1).min(rows.len() - 1));
-        self.select(rows, Some(row));
+        self.select(&rows, Some(row));
     }
 
-    /// Returns the flow to inspect. Without a selection, selects the first row instead.
+    /// Returns the flow to inspect, or lists the flows of the selected address.
+    /// Without a selection, selects the first row instead.
     pub(super) fn enter(&mut self, sample: &FlowSample) -> Option<FlowKey> {
-        let rows = sample.rows(self.group, self.show_inactive);
-        let Some(row) = self.locate(rows) else {
-            self.select(rows, Some(0));
+        let rows = self.rows(sample);
+        let Some(row) = self.locate(&rows) else {
+            self.select(&rows, Some(0));
             return None;
         };
         match rows[row].label {
             Label::Flow(key) => Some(key),
-            Label::Address(_) => None,
+            Label::Address(ip) => {
+                self.address = Some(ip);
+                self.selected = None;
+                None
+            }
         }
     }
 
@@ -371,13 +414,26 @@ pub(super) fn render(
     sample: Option<&FlowSample>,
     list: &mut FlowList,
 ) {
-    let (group, show_inactive) = (list.group, list.show_inactive);
-    let mut spans = vec!["[G] Group by  ".dim()];
-    for (index, label) in ["Source", "Destination", "Flow"].into_iter().enumerate() {
-        spans.push(super::option_label(label, group as usize == index));
-        spans.push("  ".into());
-    }
-    let toggle = if show_inactive {
+    let group = list.visible_group();
+    let spans = if let Some(ip) = list.address {
+        let title = match list.group {
+            Group::Destination => "DESTINATION",
+            _ => "SOURCE",
+        };
+        vec![
+            format!("{title} {ip}").bold(),
+            "  ".into(),
+            "[Esc] Back  ".dim(),
+        ]
+    } else {
+        let mut spans = vec!["[G] Group by  ".dim()];
+        for (index, label) in ["Source", "Destination", "Flow"].into_iter().enumerate() {
+            spans.push(super::option_label(label, group as usize == index));
+            spans.push("  ".into());
+        }
+        spans
+    };
+    let toggle = if list.show_inactive {
         "[A] Hide inactive"
     } else {
         "[A] Show inactive"
@@ -434,9 +490,9 @@ pub(super) fn render(
         1
     };
     let height = label_height + u16::from(!state_column);
-    let rows = sample.rows(group, show_inactive);
+    let rows = list.rows(sample);
     let visible = usize::from(body.height.saturating_sub(1) / height);
-    let selected = list.locate(rows);
+    let selected = list.locate(&rows);
     list.scroll_to(selected, rows.len(), visible);
     let header = Row::new(
         [
@@ -501,6 +557,8 @@ pub(super) fn render(
         };
         let text = if sample.entries.is_empty() {
             "No IPv4 TCP or UDP flows yet"
+        } else if list.address.is_some() {
+            "No visible flows for this address"
         } else {
             "All sampled flows are inactive"
         };

@@ -8,9 +8,18 @@ const WINDOW_SECONDS: usize = 60;
 const BANDWIDTH_HEIGHT: usize = 4;
 
 #[derive(Clone, Copy)]
-struct TrafficSample {
-    mbps: f64,
-    packets: u64,
+pub(super) struct TrafficSample {
+    pub(super) mbps: f64,
+    pub(super) packets: u64,
+}
+
+impl From<Snapshot> for TrafficSample {
+    fn from(stats: Snapshot) -> Self {
+        Self {
+            mbps: stats.current.mbps,
+            packets: stats.interval_packets,
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -19,7 +28,7 @@ pub(super) struct TrafficHistory {
 }
 
 impl TrafficHistory {
-    pub(super) fn record(&mut self, elapsed: Duration, stats: Option<Snapshot>) {
+    pub(super) fn record(&mut self, elapsed: Duration, sample: Option<TrafficSample>) {
         let second = elapsed.as_secs();
         while self
             .samples
@@ -29,11 +38,7 @@ impl TrafficHistory {
             self.samples.pop_front();
         }
 
-        let Some(stats) = stats else { return };
-        let sample = TrafficSample {
-            mbps: stats.current.mbps,
-            packets: stats.interval_packets,
-        };
+        let Some(sample) = sample else { return };
         if let Some((time, previous)) = self.samples.back_mut()
             && *time == second
         {
@@ -211,7 +216,6 @@ fn packet_plot(window: &[Option<TrafficSample>], width: usize) -> Line<'static> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::metrics::TrafficRate;
 
     #[test]
     fn retains_the_last_minute_of_interval_samples_and_preserves_gaps() {
@@ -219,14 +223,9 @@ mod tests {
         for second in [1, 2, 61] {
             history.record(
                 Duration::from_secs(second),
-                Some(Snapshot {
-                    packets: 1000,
-                    interval_packets: second,
-                    current: TrafficRate {
-                        mbps: second as f64,
-                        pps: second as f64,
-                    },
-                    ..Snapshot::default()
+                Some(TrafficSample {
+                    mbps: second as f64,
+                    packets: second,
                 }),
             );
         }

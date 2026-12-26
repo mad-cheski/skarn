@@ -4,6 +4,7 @@ use ratatui::{style::Stylize, text::Line};
 
 use super::{
     UNAVAILABLE,
+    charts::{self, TrafficHistory, TrafficSample},
     flows::{FlowDetail, FlowSample, protocol_name},
 };
 use crate::{
@@ -27,6 +28,9 @@ pub(super) struct Inspector {
     flow: FlowDetail,
     status: Status,
     now: Duration,
+    /// The peak and history start when the flow is opened.
+    peak: TrafficRate,
+    history: TrafficHistory,
 }
 
 impl Inspector {
@@ -36,10 +40,28 @@ impl Inspector {
             flow,
             status: Status::Tracked,
             now: flow.sampled_at,
+            peak: flow.rate,
+            history: TrafficHistory::default(),
         })
     }
 
-    pub(super) fn observe(&mut self, sample: Option<&FlowSample>) {
+    /// Clears the peak and graphs. The flow totals come from the kernel and are kept.
+    pub(super) fn reset(&mut self, sample: Option<&FlowSample>) {
+        self.peak = TrafficRate::default();
+        self.history = TrafficHistory::default();
+        self.refresh(sample);
+    }
+
+    pub(super) fn observe(&mut self, sample: Option<&FlowSample>, elapsed: Duration) {
+        self.refresh(sample);
+        let traffic = (self.status == Status::Tracked).then_some(TrafficSample {
+            mbps: self.flow.rate.mbps,
+            packets: self.flow.packets,
+        });
+        self.history.record(elapsed, traffic);
+    }
+
+    pub(super) fn refresh(&mut self, sample: Option<&FlowSample>) {
         let Some(sample) = sample else {
             self.status = Status::Unavailable;
             return;
@@ -49,11 +71,18 @@ impl Inspector {
             self.status = Status::Evicted;
             return;
         };
+        if flow.counters.first_seen != self.flow.counters.first_seen {
+            // The map evicted the flow and then tracked it again from zero.
+            self.peak = TrafficRate::default();
+            self.history = TrafficHistory::default();
+        }
+        self.peak.mbps = self.peak.mbps.max(flow.rate.mbps);
+        self.peak.pps = self.peak.pps.max(flow.rate.pps);
         self.flow = flow;
         self.status = Status::Tracked;
     }
 
-    pub(super) fn lines(&self, width: usize) -> Vec<Line<'static>> {
+    pub(super) fn lines(&self, elapsed: Duration, width: usize) -> Vec<Line<'static>> {
         let FlowDetail { key, counters, .. } = self.flow;
         let tracked = self.status == Status::Tracked;
         let state = match self.status {
@@ -113,6 +142,7 @@ impl Inspector {
         let rates = [
             ("Current", current),
             ("Average", format_rate(self.average())),
+            ("Peak", format_rate(self.peak)),
             ("Share", share),
         ];
 
@@ -130,6 +160,8 @@ impl Inspector {
             lines.push(Line::default());
             lines.extend(rates.iter().map(|rate| Line::from(field(rate))));
         }
+        lines.push(Line::default());
+        lines.extend(charts::lines(&self.history, elapsed, width));
         lines
     }
 
