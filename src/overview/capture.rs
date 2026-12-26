@@ -9,7 +9,7 @@ use ratatui::{
 };
 
 use super::theme;
-use crate::monitor::{FlowKey, Network, Packet, TcpHeader, protocol_name};
+use crate::monitor::{Direction, FlowKey, Network, Packet, TcpHeader, protocol_name};
 
 /// Packets kept for scrolling. Older ones are only counted.
 const HISTORY: usize = 1000;
@@ -49,6 +49,18 @@ const TIME: Column = column("TIME", 12, |packet, started| {
     let time = packet.timestamp.saturating_sub(started);
     (format!("{:.6}s", time.as_secs_f64()), Color::Reset)
 });
+const DIRECTION: Column = Column {
+    title: "DIR",
+    width: 3,
+    left: true,
+    value: |packet, _| {
+        let color = match packet.direction {
+            Direction::Ingress => Color::Reset,
+            Direction::Egress => theme::ACCENT,
+        };
+        (packet.direction.label().to_owned(), color)
+    },
+};
 const BYTES: Column = column("BYTES", 5, |packet, _| {
     (packet.length.to_string(), theme::BANDWIDTH)
 });
@@ -93,9 +105,10 @@ const FLOW_LABEL: Column = column("LABEL", 7, |packet, _| match packet.network {
 });
 
 /// Ordered by importance. A narrow terminal shows only the first columns.
-const fn tcp_columns(ttl: Column) -> [Column; 8] {
+const fn tcp_columns(ttl: Column) -> [Column; 9] {
     [
         TIME,
+        DIRECTION,
         BYTES,
         FLAGS,
         PAYLOAD,
@@ -107,8 +120,16 @@ const fn tcp_columns(ttl: Column) -> [Column; 8] {
 }
 const TCP_V4_COLUMNS: &[Column] = &tcp_columns(TTL);
 const TCP_V6_COLUMNS: &[Column] = &tcp_columns(HOPS);
-const UDP_V4_COLUMNS: &[Column] = &[TIME, BYTES, PAYLOAD, TTL, IDENTIFICATION, DONT_FRAGMENT];
-const UDP_V6_COLUMNS: &[Column] = &[TIME, BYTES, PAYLOAD, HOPS, FLOW_LABEL];
+const UDP_V4_COLUMNS: &[Column] = &[
+    TIME,
+    DIRECTION,
+    BYTES,
+    PAYLOAD,
+    TTL,
+    IDENTIFICATION,
+    DONT_FRAGMENT,
+];
+const UDP_V6_COLUMNS: &[Column] = &[TIME, DIRECTION, BYTES, PAYLOAD, HOPS, FLOW_LABEL];
 
 const fn column(
     title: &'static str,
@@ -195,8 +216,8 @@ impl PacketLog {
 
     pub(super) fn render(&self, frame: &mut Frame, area: Rect, scroll: &mut usize) {
         let FlowKey {
-            source,
-            destination,
+            local,
+            remote,
             protocol,
         } = self.flow;
         let protocol = protocol_name(protocol);
@@ -204,16 +225,16 @@ impl PacketLog {
             "[Esc] Stop capture and go back  [S] Save headers to a file",
             Style::new().dim(),
         ))];
-        let title = format!("{protocol} {source} → {destination}");
+        let title = format!("{protocol} {local} ↔ {remote}");
         if 9 + title.chars().count() <= usize::from(area.width) {
             heading.push(Line::from(vec![theme::section("PACKETS  "), title.bold()]));
         } else {
             heading.extend([
                 Line::from(vec![
                     theme::section("PACKETS  "),
-                    format!("{protocol} {source}").bold(),
+                    format!("{protocol} {local}").bold(),
                 ]),
-                Line::from(format!("→ {destination}").bold()),
+                Line::from(format!("↔ {remote}").bold()),
             ]);
         }
         let mut status = Line::from(vec![
@@ -244,7 +265,7 @@ impl PacketLog {
                 .areas(area);
         frame.render_widget(Paragraph::new(heading), top);
 
-        let columns = match (self.flow.protocol, self.flow.source.is_ipv4()) {
+        let columns = match (self.flow.protocol, self.flow.local.is_ipv4()) {
             (6, true) => TCP_V4_COLUMNS,
             (6, false) => TCP_V6_COLUMNS,
             (_, true) => UDP_V4_COLUMNS,
@@ -310,7 +331,7 @@ impl PacketLog {
 }
 
 /// Breaks a message between words, and inside a word only if it is longer than a line.
-fn wrap(text: &str, width: usize) -> Vec<String> {
+pub(super) fn wrap(text: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     let mut lines = vec![String::new()];
     for word in text.split(' ') {

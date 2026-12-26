@@ -1,4 +1,4 @@
-use super::{IngressStats, TrafficStats};
+use super::{Direction, Directional, InterfaceStats, TrafficStats};
 use anyhow::{Context, Result, bail};
 use libbpf_rs::{MapCore, MapFlags, MapHandle, MapMut};
 
@@ -12,12 +12,18 @@ impl TrafficCounter {
         Ok(Self { map })
     }
 
-    pub(crate) fn read(&self) -> Result<IngressStats> {
-        let key: u32 = 0;
-        let key_bytes = key.to_ne_bytes();
+    pub(crate) fn read(&self) -> Result<Directional<InterfaceStats>> {
+        Ok(Directional {
+            ingress: self.read_direction(Direction::Ingress)?,
+            egress: self.read_direction(Direction::Egress)?,
+        })
+    }
+
+    fn read_direction(&self, direction: Direction) -> Result<InterfaceStats> {
+        let key = direction as u32;
         let values = self
             .map
-            .lookup_percpu(&key_bytes, MapFlags::ANY)
+            .lookup_percpu(&key.to_ne_bytes(), MapFlags::ANY)
             .context("Failed to lookup traffic stats")?
             .context("Traffic stats not found")?;
 
@@ -25,8 +31,8 @@ impl TrafficCounter {
     }
 }
 
-fn sum_per_cpu(values: &[Vec<u8>]) -> Result<IngressStats> {
-    let mut totals = IngressStats::default();
+fn sum_per_cpu(values: &[Vec<u8>]) -> Result<InterfaceStats> {
+    let mut totals = InterfaceStats::default();
 
     for value in values {
         let (

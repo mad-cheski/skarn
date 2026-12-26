@@ -2,21 +2,19 @@ use std::time::Duration;
 
 use ratatui::{
     style::{Style, Stylize},
-    text::{Line, Span},
+    text::Line,
 };
 
 use super::{
     UNAVAILABLE,
     charts::{self, TrafficHistory, TrafficSample},
     flows::{FlowDetail, FlowSample},
-    format_bytes, theme,
+    theme, traffic,
 };
 use crate::{
     metrics::{TrafficRate, calculate_rate},
-    monitor::{FlowKey, TrafficStats, protocol_name},
+    monitor::{Direction, Directional, FlowKey, protocol_name},
 };
-
-const TWO_COLUMN_WIDTH: usize = 62;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Status {
@@ -33,8 +31,8 @@ pub(super) struct Inspector {
     status: Status,
     now: Duration,
     /// The peak and history start when the flow is opened.
-    peak: TrafficRate,
-    history: TrafficHistory,
+    peak: Directional<TrafficRate>,
+    history: Directional<TrafficHistory>,
 }
 
 impl Inspector {
@@ -49,24 +47,26 @@ impl Inspector {
             status: Status::Tracked,
             now: flow.sampled_at,
             peak: flow.rate,
-            history: TrafficHistory::default(),
+            history: Directional::default(),
         })
     }
 
     /// Clears the peak and graphs. The flow totals come from the kernel and are kept.
     pub(super) fn reset(&mut self, sample: Option<&FlowSample>) {
-        self.peak = TrafficRate::default();
-        self.history = TrafficHistory::default();
+        self.peak = Directional::default();
+        self.history = Directional::default();
         self.refresh(sample);
     }
 
     pub(super) fn observe(&mut self, sample: Option<&FlowSample>, elapsed: Duration) {
         self.refresh(sample);
-        let traffic = (self.status == Status::Tracked).then_some(TrafficSample {
-            mbps: self.flow.rate.mbps,
-            packets: self.flow.packets,
+        let traffic = (self.status == Status::Tracked).then(|| {
+            Directional::from_fn(|direction| TrafficSample {
+                mbps: self.flow.rate[direction].mbps,
+                packets: self.flow.packets[direction],
+            })
         });
-        self.history.record(elapsed, traffic);
+        TrafficHistory::record_both(&mut self.history, elapsed, traffic);
     }
 
     pub(super) fn refresh(&mut self, sample: Option<&FlowSample>) {
@@ -81,16 +81,26 @@ impl Inspector {
         };
         if flow.counters.first_seen != self.flow.counters.first_seen {
             // The map evicted the flow and then tracked it again from zero.
-            self.peak = TrafficRate::default();
-            self.history = TrafficHistory::default();
+            self.peak = Directional::default();
+            self.history = Directional::default();
         }
-        self.peak.mbps = self.peak.mbps.max(flow.rate.mbps);
-        self.peak.pps = self.peak.pps.max(flow.rate.pps);
+        self.peak = Directional::from_fn(|direction| {
+            let (peak, rate) = (self.peak[direction], flow.rate[direction]);
+            TrafficRate {
+                mbps: peak.mbps.max(rate.mbps),
+                pps: peak.pps.max(rate.pps),
+            }
+        });
         self.flow = flow;
         self.status = Status::Tracked;
     }
 
-    pub(super) fn lines(&self, elapsed: Duration, width: usize) -> Vec<Line<'static>> {
+    pub(super) fn lines(
+        &self,
+        directions: &[Direction],
+        elapsed: Duration,
+        width: usize,
+    ) -> Vec<Line<'static>> {
         let FlowDetail { key, counters, .. } = self.flow;
         let tracked = self.status == Status::Tracked;
         let (state, state_color) = match self.status {
@@ -100,7 +110,7 @@ impl Inspector {
         };
         let state_span = state.fg(state_color).bold();
         let protocol = protocol_name(key.protocol);
-        let title = format!("{protocol} {} → {}", key.source, key.destination);
+        let title = format!("{protocol} {} ↔ {}", key.local, key.remote);
         let mut lines = if 8 + title.chars().count() + state.len() <= width {
             vec![Line::from(vec![
                 theme::section("FLOW  "),
@@ -111,8 +121,8 @@ impl Inspector {
         } else {
             vec![
                 Line::from(vec![theme::section("FLOW  "), state_span]),
-                Line::from(format!("{protocol} {}", key.source)).bold(),
-                Line::from(format!("→ {}", key.destination)).bold(),
+                Line::from(format!("{protocol} {}", key.local)).bold(),
+                Line::from(format!("↔ {}", key.remote)).bold(),
             ]
         };
         lines.insert(
@@ -136,86 +146,65 @@ impl Inspector {
         lines.push(Line::default());
 
         let age = |timestamp| format_age(self.now.saturating_sub(Duration::from_nanos(timestamp)));
-        let totals = [
-            ("First seen", age(counters.first_seen)),
-            ("Last seen", age(counters.last_seen)),
-            ("Packets", counters.packets.to_string()),
-            ("Bytes", format_bytes(counters.bytes)),
-            (
-                "Avg packet",
-                format!("{} B", counters.bytes / counters.packets.max(1)),
-            ),
-        ];
         let share = if tracked {
             format!("{:.1}%", self.flow.share)
         } else {
             UNAVAILABLE.to_owned()
         };
-        let current = if tracked {
-            rate_spans(self.flow.rate)
-        } else {
-            vec![UNAVAILABLE.into()]
-        };
-        let rates = [
-            ("Current", current),
-            ("Average", rate_spans(self.average())),
-            ("Peak", rate_spans(self.peak)),
-            ("Share", vec![share.into()]),
-        ];
-
-        let label = |label: &str| format!("{label:<13}").dim();
-        if width >= TWO_COLUMN_WIDTH {
-            let mut rates = rates.into_iter();
-            lines.extend(totals.into_iter().map(|(name, value)| {
-                let mut spans = vec![label(name), format!("{value:<19}").into()];
-                if let Some((name, value)) = rates.next() {
-                    spans.push(format!("{name:<10}").dim());
-                    spans.extend(value);
-                }
-                Line::from(spans)
-            }));
-        } else {
-            lines.extend(
-                totals
-                    .into_iter()
-                    .map(|(name, value)| Line::from(vec![label(name), value.into()])),
-            );
-            lines.push(Line::default());
-            lines.extend(rates.into_iter().map(|(name, value)| {
-                let mut spans = vec![label(name)];
-                spans.extend(value);
-                Line::from(spans)
-            }));
+        let mut row = Line::default();
+        for (label, value) in [
+            ("First seen", age(counters.first_seen)),
+            ("Last seen", age(counters.last_seen)),
+            ("Share", share),
+        ] {
+            let gap = if row.width() == 0 { "" } else { "    " };
+            let field = Line::from(vec![format!("{gap}{label} ").dim(), value.into()]);
+            if row.width() + field.width() > width {
+                lines.push(std::mem::replace(
+                    &mut row,
+                    Line::from(field.to_string().trim_start().to_owned()),
+                ));
+            } else {
+                row.extend(field);
+            }
         }
+        lines.extend([row, Line::default()]);
+
+        let totals = Directional {
+            ingress: counters.ingress,
+            egress: counters.egress,
+        };
+        lines.extend(traffic::table(
+            "TRAFFIC",
+            &[
+                traffic::Row::rates("Current", tracked.then_some(self.flow.rate)),
+                traffic::Row::rates("Average", Some(self.average())),
+                traffic::Row::rates("Peak", Some(self.peak)),
+                traffic::Row::totals("Total", Some(totals)),
+                traffic::Row::packet_size("Avg packet", totals),
+            ],
+            directions,
+            width,
+        ));
         lines.push(Line::default());
-        lines.extend(charts::lines(&self.history, elapsed, width));
+        lines.extend(charts::lines(&self.history, directions, elapsed, width));
         lines
     }
 
     /// Average since the flow was first seen.
-    fn average(&self) -> TrafficRate {
+    fn average(&self) -> Directional<TrafficRate> {
         let counters = self.flow.counters;
         let lifetime = self
             .flow
             .sampled_at
             .saturating_sub(Duration::from_nanos(counters.first_seen));
-        calculate_rate(
-            TrafficStats {
-                packets: counters.packets,
-                bytes: counters.bytes,
-            },
-            // A flow that just started would otherwise report an inflated rate.
-            lifetime.max(Duration::from_secs(1)),
-        )
+        // A flow that just started would otherwise report an inflated rate.
+        let lifetime = lifetime.max(Duration::from_secs(1));
+        Directional {
+            ingress: calculate_rate(counters.ingress, lifetime),
+            egress: calculate_rate(counters.egress, lifetime),
+        }
     }
-}
-
-fn rate_spans(rate: TrafficRate) -> Vec<Span<'static>> {
-    vec![
-        format!("{:.2} Mbps", rate.mbps).fg(theme::BANDWIDTH),
-        "  ".into(),
-        format!("{:.0} pps", rate.pps).fg(theme::PACKETS),
-    ]
 }
 
 fn format_age(age: Duration) -> String {

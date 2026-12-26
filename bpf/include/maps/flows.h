@@ -4,15 +4,16 @@
 #include <bpf/bpf_helpers.h>
 
 #include "flow.h"
+#include "traffic.h"
 
 struct skarn_flow_stats {
-  __u64 packets;
-  __u64 bytes;
+  struct traffic_stats ingress;
+  struct traffic_stats egress;
   __u64 first_seen;
   __u64 last_seen;
 };
 
-_Static_assert(sizeof(struct skarn_flow_stats) == 32,
+_Static_assert(sizeof(struct skarn_flow_stats) == 48,
                "Invalid flow stats size");
 
 struct {

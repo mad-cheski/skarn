@@ -1,19 +1,19 @@
 use std::time::{Duration, Instant};
 
 use super::{ProtocolRate, ProtocolRates, Snapshot, TrafficRate};
-use crate::monitor::{IngressStats, TrafficStats};
+use crate::monitor::{InterfaceStats, TrafficStats};
 
 pub(crate) struct Collector {
     initial: TrafficStats,
     totals_base: TrafficStats,
-    previous: IngressStats,
+    previous: InterfaceStats,
     started: Instant,
     last_sample: Instant,
     peak: TrafficRate,
 }
 
 impl Collector {
-    pub(crate) fn new(initial: IngressStats, started: Instant) -> Self {
+    pub(crate) fn new(initial: InterfaceStats, started: Instant) -> Self {
         Self {
             initial: initial.total,
             totals_base: TrafficStats::default(),
@@ -24,28 +24,26 @@ impl Collector {
         }
     }
 
-    pub(crate) fn reset(&mut self, baseline: IngressStats, now: Instant) {
+    pub(crate) fn reset(&mut self, baseline: InterfaceStats, now: Instant) {
         *self = Self::new(baseline, now);
         self.totals_base = baseline.total;
     }
 
-    pub(crate) fn sample(&mut self, stats: IngressStats) -> Snapshot {
+    pub(crate) fn sample(&mut self, stats: InterfaceStats) -> Snapshot {
         self.sample_at(stats, Instant::now())
     }
 
-    fn sample_at(&mut self, stats: IngressStats, now: Instant) -> Snapshot {
+    fn sample_at(&mut self, stats: InterfaceStats, now: Instant) -> Snapshot {
         let elapsed = now.duration_since(self.last_sample);
         let interval = counter_delta(stats.total, self.previous.total);
         let tcp = counter_delta(stats.tcp, self.previous.tcp);
         let udp = counter_delta(stats.udp, self.previous.udp);
         let icmp = counter_delta(stats.icmp, self.previous.icmp);
-        // A lookup can overlap a packet update on another CPU.
         let classified = TrafficStats {
             packets: tcp.packets + udp.packets + icmp.packets,
             bytes: tcp.bytes + udp.bytes + icmp.bytes,
         };
         let other = counter_delta(interval, classified);
-        let total_packets = interval.packets.max(classified.packets);
         let current = calculate_rate(interval, elapsed);
         let average = calculate_rate(
             counter_delta(stats.total, self.initial),
@@ -60,24 +58,25 @@ impl Collector {
         Snapshot {
             packets: totals.packets,
             bytes: totals.bytes,
-            interval_packets: interval.packets,
+            // A lookup can overlap a packet update on another CPU.
+            interval_packets: interval.packets.max(classified.packets),
             current,
             average,
             peak: self.peak,
             protocols: ProtocolRates {
-                tcp: protocol_rate(tcp, total_packets, elapsed),
-                udp: protocol_rate(udp, total_packets, elapsed),
-                icmp: protocol_rate(icmp, total_packets, elapsed),
-                other: protocol_rate(other, total_packets, elapsed),
+                tcp: protocol_rate(tcp, elapsed),
+                udp: protocol_rate(udp, elapsed),
+                icmp: protocol_rate(icmp, elapsed),
+                other: protocol_rate(other, elapsed),
             },
         }
     }
 }
 
-fn protocol_rate(stats: TrafficStats, total_packets: u64, elapsed: Duration) -> ProtocolRate {
+fn protocol_rate(stats: TrafficStats, elapsed: Duration) -> ProtocolRate {
     ProtocolRate {
-        traffic: calculate_rate(stats, elapsed),
-        share: packet_share(stats.packets, total_packets),
+        rate: calculate_rate(stats, elapsed),
+        packets: stats.packets,
     }
 }
 
@@ -112,10 +111,10 @@ pub(crate) fn calculate_rate(stats: TrafficStats, elapsed: Duration) -> TrafficR
 mod tests {
     use super::*;
 
-    fn totals(packets: u64, bytes: u64) -> IngressStats {
-        IngressStats {
+    fn totals(packets: u64, bytes: u64) -> InterfaceStats {
+        InterfaceStats {
             total: TrafficStats { packets, bytes },
-            ..IngressStats::default()
+            ..InterfaceStats::default()
         }
     }
 
@@ -141,7 +140,7 @@ mod tests {
     #[test]
     fn tracks_session_average_and_independent_peaks_through_an_idle_interval() {
         let started = Instant::now();
-        let mut collector = Collector::new(IngressStats::default(), started);
+        let mut collector = Collector::new(InterfaceStats::default(), started);
         collector.sample_at(totals(400, 1_000_000), started + Duration::from_secs(2));
         let totals = totals(450, 2_000_000);
         let active = collector.sample_at(totals, started + Duration::from_secs(3));
@@ -164,7 +163,7 @@ mod tests {
     #[test]
     fn reports_protocol_rates_and_restarts_the_session_from_live_counters() {
         let started = Instant::now();
-        let baseline = IngressStats {
+        let baseline = InterfaceStats {
             total: TrafficStats {
                 packets: 100,
                 bytes: 1_000_000,
@@ -182,11 +181,11 @@ mod tests {
                 bytes: 100_000,
             },
         };
-        let mut collector = Collector::new(IngressStats::default(), started);
+        let mut collector = Collector::new(InterfaceStats::default(), started);
         collector.sample_at(baseline, started + Duration::from_secs(1));
         collector.reset(baseline, started + Duration::from_secs(2));
 
-        let next = IngressStats {
+        let next = InterfaceStats {
             total: TrafficStats {
                 packets: 120,
                 bytes: 1_500_000,
@@ -208,13 +207,17 @@ mod tests {
         assert_eq!((snapshot.packets, snapshot.bytes), (20, 500_000));
         assert_eq!(snapshot.average.pps, 20.0);
         assert_eq!(snapshot.peak.pps, 20.0);
-        assert_eq!(snapshot.protocols.tcp.traffic.pps, 5.0);
-        assert_eq!(snapshot.protocols.tcp.traffic.mbps, 2.0);
-        assert_eq!(snapshot.protocols.tcp.share, 25.0);
-        assert_eq!(snapshot.protocols.udp.share, 30.0);
-        assert_eq!(snapshot.protocols.icmp.share, 5.0);
-        assert_eq!(snapshot.protocols.other.share, 40.0);
-        assert_eq!(snapshot.protocols.other.traffic.pps, 8.0);
-        assert_eq!(snapshot.protocols.other.traffic.mbps, 0.4);
+        let ProtocolRates {
+            tcp,
+            udp,
+            icmp,
+            other,
+        } = snapshot.protocols;
+        assert_eq!((tcp.rate.pps, tcp.rate.mbps), (5.0, 2.0));
+        assert_eq!(
+            [tcp, udp, icmp, other].map(|protocol| protocol.packets),
+            [5, 6, 1, 8]
+        );
+        assert_eq!((other.rate.pps, other.rate.mbps), (8.0, 0.4));
     }
 }

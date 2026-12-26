@@ -2,7 +2,7 @@
 
 **`htop` for network traffic, powered by eBPF and XDP.**
 
-Skarn shows what is arriving at a Linux network interface, live and in the terminal. It counts packets inside the kernel and reads only the totals, instead of copying every packet to userspace.
+Skarn shows the traffic of a Linux network interface, live and in the terminal. It counts packets inside the kernel and reads only the totals, instead of copying every packet to userspace.
 
 ```text
  SKARN / OVERVIEW                                                veth0 | 00:00:04
@@ -10,11 +10,11 @@ Skarn shows what is arriving at a Linux network interface, live and in the termi
 
  Overview      [Flows]   [Tab]
 
- [G] Group by  Source  Destination  [Flow]  [A] Show inactive  [Enter] Select
- FLOW                                               Mbps      PPS  SHARE    STATE
- UDP [2001:db8::2]:40000                            1.76      392  66.7%   ACTIVE
-   → [2001:db8::1]:9001
- UDP 192.0.2.2:40000 → 192.0.2.1:9001               0.42       98  16.7%   ACTIVE
+ [G] Group by  Remote  Local  [Flow]  [A] Show inactive  [Enter] Select
+ FLOW                                            IN Mbps OUT Mbps  SHARE    STATE
+ TCP 192.0.2.1:9000 ↔ 192.0.2.2:52344               0.03    20.90  90.0%   ACTIVE
+ UDP [2001:db8::1]:9001                             0.44     0.13  10.0%   ACTIVE
+   ↔ [2001:db8::2]:40000
 
  --------------------------------------------------------------------------------
  [Q] Quit  [P] Pause  [R] Reset stats  [?] Help
@@ -22,14 +22,14 @@ Skarn shows what is arriving at a Linux network interface, live and in the termi
 
 ## Features
 
-- **Overview:** bandwidth, packet rate, and protocol share, with 60-second graphs.
-- **Flows:** IPv4 and IPv6 TCP and UDP traffic, by source, destination, or flow.
+- **Overview:** incoming and outgoing bandwidth, packet rate, and protocol share, with 60-second graphs.
+- **Flows:** IPv4 and IPv6 TCP and UDP traffic, by remote address, local address, or flow. Both directions of a connection share one row.
 - **Inspector:** totals, age, rates, and graphs of a single flow.
 - **Header capture:** the packets of one flow, live, with an export to PCAP. Payloads are never displayed or saved.
 
 ## Usage
 
-Skarn needs Linux 5.18 or later with BTF, and root privileges. To build it, you also need Rust, Clang, and the native dependencies of [`libbpf-rs`](https://github.com/libbpf/libbpf-rs).
+Skarn needs Linux 5.18 or later with BTF, and root privileges. Outgoing traffic needs Linux 6.6 or later. To build it, you also need Rust, Clang, and the native dependencies of [`libbpf-rs`](https://github.com/libbpf/libbpf-rs).
 
 ```bash
 cargo build --release
@@ -50,11 +50,13 @@ Flows without packets for 30 seconds are hidden. Press `A` to show them.
 
 ## How it works
 
-An XDP program counts each packet, updates its flow, and lets it pass. Skarn reads those counters once per second to calculate the rates. Header capture is off until you ask for it, and it copies only packets of the selected flow.
+An XDP program reads incoming packets and a TCX program reads outgoing ones. They count each packet, update its flow, and let it pass. Skarn reads those counters once per second to calculate the rates. Header capture is off until you ask for it, and it copies only packets of the selected flow.
 
 The kernel keeps up to 65,536 flows for each IP version and replaces the least recently used ones when it runs out of space. The interface totals are counted separately, so they stay correct.
 
-**Current limits:** only incoming traffic is visible, and flows are not separated by VLAN.
+The kernel hands large outgoing packets to the network card, which splits them. Skarn counts the resulting packets, but a header capture shows each large packet once.
+
+**Current limits:** flows are not separated by VLAN.
 
 ## Development
 
@@ -79,6 +81,6 @@ Run the tests with `cargo test`. Those that load the eBPF program need root and 
 - [x] IPv4 and IPv6 flow tracking
 - [x] Flow inspection
 - [x] Header capture and PCAP export
-- [ ] Bidirectional traffic visibility
+- [x] Bidirectional traffic visibility
 - [ ] Passive monitoring of existing services
 - [ ] TCP and UDP diagnostic server and client for connectivity testing

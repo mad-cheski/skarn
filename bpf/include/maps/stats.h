@@ -3,12 +3,9 @@
 #include "vmlinux.h"
 #include <bpf/bpf_helpers.h>
 
-struct traffic_stats {
-  __u64 packets;
-  __u64 bytes;
-};
+#include "traffic.h"
 
-struct ingress_stats {
+struct interface_stats {
   struct traffic_stats total;
   struct traffic_stats tcp;
   struct traffic_stats udp;
@@ -17,7 +14,8 @@ struct ingress_stats {
 
 struct {
   __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
-  __uint(max_entries, 1);
+  // One entry for each direction.
+  __uint(max_entries, 2);
   __type(key, __u32);
-  __type(value, struct ingress_stats);
+  __type(value, struct interface_stats);
 } packet_count SEC(".maps");

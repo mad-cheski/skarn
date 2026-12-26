@@ -4,6 +4,7 @@
 #include <bpf/bpf_helpers.h>
 
 #include "flow.h"
+#include "traffic.h"
 
 // The longest Ethernet, IPv4 and TCP headers, with two VLAN tags:
 // 14 + 8 + 60 + 60 bytes. With IPv6, this leaves room for 20 bytes of extension
@@ -21,13 +22,16 @@ struct capture_state {
 
 struct captured_packet {
   __u64 timestamp;
+  // An outgoing packet can still be larger than the MTU.
   __u32 length;
   __u32 captured;
   __u8 data[CAPTURE_BYTES];
-  __u8 padding[2];
+  __u8 direction;
+  __u8 padding;
 };
 
-_Static_assert(sizeof(struct capture_state) == 72, "Invalid capture state size");
+_Static_assert(sizeof(struct capture_state) == 72,
+               "Invalid capture state size");
 _Static_assert(sizeof(struct captured_packet) == 160,
                "Invalid captured packet size");
 

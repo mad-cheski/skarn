@@ -8,7 +8,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use libbpf_rs::{MapCore, MapFlags, MapHandle, MapMut, RingBuffer, RingBufferBuilder};
 
-use super::FlowKey;
+use super::{Direction, FlowKey};
 
 // Layout of `struct capture_state`.
 const V6_KEY_OFFSET: usize = 16;
@@ -16,9 +16,10 @@ const VERSION_OFFSET: usize = 56;
 const MISSED_OFFSET: usize = 64;
 const STATE_BYTES: usize = 72;
 const RECORD_HEADER_BYTES: usize = 16;
-const ETHERNET_BYTES: usize = 14;
 /// Must match `CAPTURE_BYTES` in `bpf/include/maps/capture.h`.
 pub(crate) const CAPTURE_BYTES: usize = 142;
+const DIRECTION_OFFSET: usize = RECORD_HEADER_BYTES + CAPTURE_BYTES;
+const ETHERNET_BYTES: usize = 14;
 /// More records than the ring holds, so one read cannot chase a fast sender forever.
 const RECORDS_PER_READ: usize = 8192;
 
@@ -26,9 +27,10 @@ const RECORDS_PER_READ: usize = 8192;
 pub(crate) struct Packet {
     /// `CLOCK_MONOTONIC` time at which XDP received the packet.
     pub(crate) timestamp: Duration,
+    pub(crate) direction: Direction,
     /// Frame length, including the Ethernet header.
     pub(crate) length: u32,
-    pub(crate) payload: u16,
+    pub(crate) payload: u32,
     /// Time to live in IPv4 and hop limit in IPv6.
     pub(crate) ttl: u8,
     pub(crate) network: Network,
@@ -169,23 +171,21 @@ impl Capture {
 /// Encodes `struct capture_state` with an active capture and no missed packets.
 fn encode_state(flow: FlowKey) -> [u8; STATE_BYTES] {
     let mut state = [0; STATE_BYTES];
-    let (key, version): (Vec<u8>, u64) = match (flow.source.ip(), flow.destination.ip()) {
-        (IpAddr::V4(source), IpAddr::V4(destination)) => {
-            ([source.octets(), destination.octets()].concat(), 4)
-        }
-        (source, destination) => {
+    let (key, version): (Vec<u8>, u64) = match (flow.remote.ip(), flow.local.ip()) {
+        (IpAddr::V4(remote), IpAddr::V4(local)) => ([remote.octets(), local.octets()].concat(), 4),
+        (remote, local) => {
             let octets = |ip| match ip {
                 IpAddr::V4(ip) => ip.to_ipv6_mapped().octets(),
                 IpAddr::V6(ip) => ip.octets(),
             };
-            ([octets(source), octets(destination)].concat(), 6)
+            ([octets(remote), octets(local)].concat(), 6)
         }
     };
     let start = if version == 4 { 0 } else { V6_KEY_OFFSET };
     let (addresses, rest) = state[start..].split_at_mut(key.len());
     addresses.copy_from_slice(&key);
-    rest[0..2].copy_from_slice(&flow.source.port().to_be_bytes());
-    rest[2..4].copy_from_slice(&flow.destination.port().to_be_bytes());
+    rest[0..2].copy_from_slice(&flow.remote.port().to_be_bytes());
+    rest[2..4].copy_from_slice(&flow.local.port().to_be_bytes());
     rest[4] = flow.protocol;
     state[VERSION_OFFSET..MISSED_OFFSET].copy_from_slice(&version.to_ne_bytes());
     state
@@ -196,7 +196,14 @@ fn parse_record(record: &[u8]) -> Option<(FlowKey, Packet)> {
     let timestamp = u64::from_ne_bytes(*record.first_chunk()?);
     let length = u32::from_ne_bytes(*record.get(8..)?.first_chunk()?);
     let captured = u32::from_ne_bytes(*record.get(12..)?.first_chunk()?) as usize;
-    let frame = record.get(RECORD_HEADER_BYTES..)?.get(..captured)?;
+    let frame = record
+        .get(RECORD_HEADER_BYTES..DIRECTION_OFFSET)?
+        .get(..captured)?;
+    let direction = match record.get(DIRECTION_OFFSET)? {
+        0 => Direction::Ingress,
+        1 => Direction::Egress,
+        _ => return None,
+    };
 
     let mut ether_type = word(frame, 12)?;
     let mut link_bytes = ETHERNET_BYTES;
@@ -232,6 +239,17 @@ fn parse_record(record: &[u8]) -> Option<(FlowKey, Packet)> {
         _ => return None,
     };
 
+    let source = SocketAddr::new(header.source, word(transport, 0)?);
+    let destination = SocketAddr::new(header.destination, word(transport, 2)?);
+    let (local, remote) = match direction {
+        Direction::Ingress => (destination, source),
+        Direction::Egress => (source, destination),
+    };
+    // IP cannot store the size of a packet over 64 KiB, which the card splits later.
+    let ip_bytes = match header.total {
+        Some(total) => total,
+        None => (length as usize).checked_sub(link_bytes)?,
+    };
     let headers_length = link_bytes + header.length + transport_bytes;
     let mut headers = [0; CAPTURE_BYTES];
     headers
@@ -239,15 +257,15 @@ fn parse_record(record: &[u8]) -> Option<(FlowKey, Packet)> {
         .copy_from_slice(frame.get(..headers_length)?);
     Some((
         FlowKey {
-            source: SocketAddr::new(header.source, word(transport, 0)?),
-            destination: SocketAddr::new(header.destination, word(transport, 2)?),
+            local,
+            remote,
             protocol: header.protocol,
         },
         Packet {
             timestamp: Duration::from_nanos(timestamp),
+            direction,
             length,
-            payload: header
-                .total
+            payload: ip_bytes
                 .saturating_sub(header.length + transport_bytes)
                 .try_into()
                 .ok()?,
@@ -268,8 +286,8 @@ struct IpHeader {
     network: Network,
     /// Bytes before the transport header.
     length: usize,
-    /// Bytes of the whole IP packet.
-    total: usize,
+    /// Bytes of the whole IP packet, if the header can store them.
+    total: Option<usize>,
 }
 
 fn parse_ipv4(ip: &[u8]) -> Option<IpHeader> {
@@ -284,7 +302,7 @@ fn parse_ipv4(ip: &[u8]) -> Option<IpHeader> {
             dont_fragment: header[6] & 0x40 != 0,
         },
         length: usize::from(header[0] & 0x0f) * 4,
-        total: word(header, 2)?.into(),
+        total: Some(word(header, 2)?.into()).filter(|&total| total > 0),
     })
 }
 
@@ -315,7 +333,9 @@ fn parse_ipv6(ip: &[u8]) -> Option<IpHeader> {
             flow_label: long(header, 0)? & 0x000f_ffff,
         },
         length,
-        total: header.len() + usize::from(word(header, 4)?),
+        total: Some(usize::from(word(header, 4)?))
+            .filter(|&payload| payload > 0)
+            .map(|payload| header.len() + payload),
     })
 }
 
@@ -336,7 +356,7 @@ where
 
 /// A TCP packet without options, for tests of code that uses captured packets.
 #[cfg(test)]
-pub(crate) fn sample_packet(timestamp: Duration, payload: u16) -> Packet {
+pub(crate) fn sample_packet(timestamp: Duration, payload: u32) -> Packet {
     let mut headers = [0; CAPTURE_BYTES];
     headers[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
     headers[14] = 0x45;
@@ -344,7 +364,8 @@ pub(crate) fn sample_packet(timestamp: Duration, payload: u16) -> Packet {
     headers[46] = 0x50;
     Packet {
         timestamp,
-        length: 54 + u32::from(payload),
+        direction: Direction::Ingress,
+        length: 54 + payload,
         payload,
         ttl: 63,
         network: Network::V4 {
@@ -373,16 +394,16 @@ mod tests {
 
     fn flow(source_port: u16, protocol: u8) -> FlowKey {
         FlowKey {
-            source: SocketAddr::from(([192, 0, 2, 2], source_port)),
-            destination: SocketAddr::from(([192, 0, 2, 1], 443)),
+            remote: SocketAddr::from(([192, 0, 2, 2], source_port)),
+            local: SocketAddr::from(([192, 0, 2, 1], 443)),
             protocol,
         }
     }
 
     fn flow_v6(source_port: u16, protocol: u8) -> FlowKey {
         FlowKey {
-            source: format!("[2001:db8::2]:{source_port}").parse().unwrap(),
-            destination: "[2001:db8::1]:443".parse().unwrap(),
+            remote: format!("[2001:db8::2]:{source_port}").parse().unwrap(),
+            local: "[2001:db8::1]:443".parse().unwrap(),
             protocol,
         }
     }
@@ -390,14 +411,12 @@ mod tests {
     /// Builds an IPv6 frame from the transport part of the IPv4 one, after a
     /// destination options header of `extension` bytes.
     fn frame_v6(flow: FlowKey, extension: usize, payload: usize) -> Vec<u8> {
-        let (IpAddr::V6(source), IpAddr::V6(destination)) =
-            (flow.source.ip(), flow.destination.ip())
-        else {
+        let (IpAddr::V6(remote), IpAddr::V6(local)) = (flow.remote.ip(), flow.local.ip()) else {
             panic!("not an IPv6 flow");
         };
         let v4 = FlowKey {
-            source: SocketAddr::from(([0; 4], flow.source.port())),
-            destination: SocketAddr::from(([0; 4], flow.destination.port())),
+            remote: SocketAddr::from(([0; 4], flow.remote.port())),
+            local: SocketAddr::from(([0; 4], flow.local.port())),
             ..flow
         };
         let segment = &frame(v4, payload)[14 + 24..];
@@ -408,8 +427,8 @@ mod tests {
         ip[4..6].copy_from_slice(&((extension + segment.len()) as u16).to_be_bytes());
         ip[6] = flow.protocol;
         ip[7] = 63;
-        ip[8..24].copy_from_slice(&source.octets());
-        ip[24..40].copy_from_slice(&destination.octets());
+        ip[8..24].copy_from_slice(&remote.octets());
+        ip[24..40].copy_from_slice(&local.octets());
         if extension > 0 {
             ip[6] = 60;
             ip[40] = flow.protocol;
@@ -419,7 +438,7 @@ mod tests {
         frame
     }
 
-    /// A TCP or UDP frame with IPv4 options, TCP options and `payload` bytes of data.
+    /// An incoming TCP or UDP frame with IPv4 options, TCP options and `payload` bytes of data.
     fn frame(flow: FlowKey, payload: usize) -> Vec<u8> {
         let transport = if flow.protocol == 6 { 32 } else { 8 };
         let mut frame = vec![0; 14 + 24 + transport + payload];
@@ -431,15 +450,13 @@ mod tests {
         ip[6] = 0x40;
         ip[8] = 63;
         ip[9] = flow.protocol;
-        if let (IpAddr::V4(source), IpAddr::V4(destination)) =
-            (flow.source.ip(), flow.destination.ip())
-        {
-            ip[12..16].copy_from_slice(&source.octets());
-            ip[16..20].copy_from_slice(&destination.octets());
+        if let (IpAddr::V4(remote), IpAddr::V4(local)) = (flow.remote.ip(), flow.local.ip()) {
+            ip[12..16].copy_from_slice(&remote.octets());
+            ip[16..20].copy_from_slice(&local.octets());
         }
         let segment = &mut ip[24..];
-        segment[0..2].copy_from_slice(&flow.source.port().to_be_bytes());
-        segment[2..4].copy_from_slice(&flow.destination.port().to_be_bytes());
+        segment[0..2].copy_from_slice(&flow.remote.port().to_be_bytes());
+        segment[2..4].copy_from_slice(&flow.local.port().to_be_bytes());
         if flow.protocol == 6 {
             segment[4..8].copy_from_slice(&0x0102_0304u32.to_be_bytes());
             segment[8..12].copy_from_slice(&0x0506_0708u32.to_be_bytes());
@@ -464,22 +481,32 @@ mod tests {
         frame
     }
 
+    /// Swaps the ends of a flow. The incoming frame of the result is an outgoing
+    /// frame of the original.
+    fn reversed(flow: FlowKey) -> FlowKey {
+        FlowKey {
+            local: flow.remote,
+            remote: flow.local,
+            ..flow
+        }
+    }
+
     fn record(frame: &[u8], captured: usize) -> Vec<u8> {
         let mut record = 5_000_000_000u64.to_ne_bytes().to_vec();
         record.extend((frame.len() as u32).to_ne_bytes());
         record.extend((captured as u32).to_ne_bytes());
         record.extend(&frame[..captured]);
-        record.resize(160, 0xff);
+        record.resize(160, 0);
         record
     }
 
-    fn expected(flow: FlowKey, length: u32, payload: u16) -> Packet {
-        let headers_length = length as usize - usize::from(payload);
+    fn expected(flow: FlowKey, length: u32, payload: u32) -> Packet {
+        let headers_length = (length - payload) as usize;
         let mut headers = [0; CAPTURE_BYTES];
-        headers[..headers_length]
-            .copy_from_slice(&frame(flow, usize::from(payload))[..headers_length]);
+        headers[..headers_length].copy_from_slice(&frame(flow, payload as usize)[..headers_length]);
         Packet {
             timestamp: Duration::from_secs(5),
+            direction: Direction::Ingress,
             length,
             payload,
             ttl: 63,
@@ -555,6 +582,31 @@ mod tests {
     }
 
     #[test]
+    fn reads_the_ends_and_size_of_a_large_outgoing_packet() {
+        for (key, mut frame, size_at) in [
+            (
+                flow(1001, 6),
+                frame(reversed(flow(1001, 6)), 70_000),
+                14 + 2,
+            ),
+            (
+                flow_v6(1001, 6),
+                frame_v6(reversed(flow_v6(1001, 6)), 0, 70_000),
+                14 + 4,
+            ),
+        ] {
+            // IP cannot store this size, so the kernel leaves it as zero.
+            frame[size_at..size_at + 2].fill(0);
+            let mut bytes = record(&frame, CAPTURE_BYTES);
+            bytes[DIRECTION_OFFSET] = 1;
+            let (flow, packet) = parse_record(&bytes).unwrap();
+            assert_eq!(flow, key);
+            assert_eq!(packet.direction, Direction::Egress);
+            assert_eq!(packet.payload, 70_000);
+        }
+    }
+
+    #[test]
     fn rejects_incomplete_records() {
         let frame = frame(flow(1001, 6), 0);
         assert!(parse_record(&[]).is_none());
@@ -562,6 +614,9 @@ mod tests {
         for captured in [0, 13, 30, 40, 57, 69] {
             assert!(parse_record(&record(&frame, captured)).is_none());
         }
+        let mut unknown_direction = record(&frame, 70);
+        unknown_direction[DIRECTION_OFFSET] = 2;
+        assert!(parse_record(&unknown_direction).is_none());
         let mut oversized = record(&frame, 70);
         oversized[12..16].copy_from_slice(&u32::MAX.to_ne_bytes());
         assert!(parse_record(&oversized).is_none());
@@ -673,11 +728,14 @@ mod tests {
         let flows = reader.read()?;
         assert_eq!(flows.len(), 4);
         assert_eq!(
-            (flows[&tcp].packets, flows[&tcp].bytes),
+            (flows[&tcp].ingress.packets, flows[&tcp].ingress.bytes),
             (4, 1086 + 102 + 190 + 86)
         );
-        assert_eq!((flows[&udp].packets, flows[&udp].bytes), (1, 67));
-        assert_eq!(flows[&v4].packets, 2);
+        assert_eq!(
+            (flows[&udp].ingress.packets, flows[&udp].ingress.bytes),
+            (1, 67)
+        );
+        assert_eq!(flows[&v4].ingress.packets, 2);
         Ok(())
     }
     #[test]
@@ -719,12 +777,108 @@ mod tests {
 
         let flows = reader.read()?;
         assert_eq!(flows.len(), 2);
-        assert_eq!((flows[&v4].packets, flows[&v6].packets), (3, 3));
-        let stats = counter.read()?;
+        assert_eq!(
+            (flows[&v4].ingress.packets, flows[&v6].ingress.packets),
+            (3, 3)
+        );
+        let stats = counter.read()?.ingress;
         assert_eq!(
             (stats.total.packets, stats.tcp.packets, stats.udp.packets),
             (8, 3, 3)
         );
+        Ok(())
+    }
+    #[test]
+    #[ignore = "requires root to load the BPF program"]
+    fn kernel_joins_both_directions_of_a_flow() -> Result<()> {
+        // Offsets in `struct __sk_buff`.
+        const CONTEXT_BYTES: usize = 192;
+        const WIRE_LENGTH: usize = 160;
+        const SEGMENTS: usize = 164;
+        const SEGMENT_SIZE: usize = 176;
+        const NEXT: u32 = -1i32 as u32;
+
+        let mut object = MaybeUninit::uninit();
+        let monitor = Monitor::load(&mut object)?;
+        let mut capture = monitor.capture()?;
+        let mut reader = monitor.flow_reader()?;
+        let counter = monitor.traffic_counter()?;
+        let receive = |frame: &[u8]| {
+            let input = ProgramInput {
+                data_in: Some(frame),
+                ..ProgramInput::default()
+            };
+            monitor.skel.progs.default_xdp.test_run(input).map(|_| ())
+        };
+        let send = |frame: &[u8], fields: &[(usize, u32)]| -> Result<()> {
+            let mut context = [0; CONTEXT_BYTES];
+            for &(offset, value) in fields {
+                context[offset..offset + 4].copy_from_slice(&value.to_ne_bytes());
+            }
+            let input = ProgramInput {
+                context_in: Some(&mut context),
+                data_in: Some(frame),
+                ..ProgramInput::default()
+            };
+            let output = monitor.skel.progs.default_egress.test_run(input)?;
+            // Other programs and the packet itself must always continue.
+            assert_eq!(output.return_value, NEXT);
+            Ok(())
+        };
+
+        for (key, request, response) in [
+            (
+                flow(1001, 6),
+                frame(flow(1001, 6), 0),
+                frame(reversed(flow(1001, 6)), 3000),
+            ),
+            (
+                flow_v6(1001, 6),
+                frame_v6(flow_v6(1001, 6), 0, 0),
+                frame_v6(reversed(flow_v6(1001, 6)), 0, 3000),
+            ),
+        ] {
+            capture.select(Some(key))?;
+            receive(&request)?;
+            send(&response, &[])?;
+            // The card will split this packet in three.
+            send(&response, &[(WIRE_LENGTH, 5000), (SEGMENTS, 3)])?;
+            send(&response, &[(WIRE_LENGTH, 5000), (SEGMENT_SIZE, 1500)])?;
+
+            let (packets, missed) = capture.read()?;
+            assert_eq!(missed, 0);
+            assert_eq!(
+                packets.iter().map(|p| p.direction).collect::<Vec<_>>(),
+                [
+                    Direction::Ingress,
+                    Direction::Egress,
+                    Direction::Egress,
+                    Direction::Egress
+                ]
+            );
+            let headers = response.len() - 3000;
+            assert_eq!(packets[1].headers(), &response[..headers]);
+            assert_eq!(packets[1].payload, 3000);
+
+            let flows = reader.read()?;
+            let stats = flows[&key];
+            assert_eq!(
+                (stats.ingress.packets, stats.ingress.bytes),
+                (1, request.len() as u64)
+            );
+            assert_eq!(
+                (stats.egress.packets, stats.egress.bytes),
+                (1 + 3 + 3, response.len() as u64 + 10_000)
+            );
+        }
+        assert_eq!(reader.read()?.len(), 2);
+        let stats = counter.read()?;
+        assert_eq!(
+            (stats.ingress.tcp.packets, stats.egress.tcp.packets),
+            (2, 14)
+        );
+        assert_eq!(stats.ingress.total.packets, 2);
+        assert_eq!(stats.egress.total.packets, 14);
         Ok(())
     }
 }

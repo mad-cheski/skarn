@@ -22,23 +22,23 @@ use super::theme;
 use crate::{
     bpf::types::skarn_flow_stats,
     metrics::{TrafficRate, calculate_rate, counter_delta, packet_share},
-    monitor::{FlowCounters, FlowKey, TrafficStats, protocol_name},
+    monitor::{Direction, Directional, FlowCounters, FlowKey, TrafficStats, protocol_name},
 };
 
 #[derive(Clone, Copy, Default)]
 enum Group {
     #[default]
-    Source,
-    Destination,
+    Remote,
+    Local,
     Flow,
 }
 
 impl Group {
     fn next(self) -> Self {
         match self {
-            Self::Source => Self::Destination,
-            Self::Destination => Self::Flow,
-            Self::Flow => Self::Source,
+            Self::Remote => Self::Local,
+            Self::Local => Self::Flow,
+            Self::Flow => Self::Remote,
         }
     }
 }
@@ -145,37 +145,31 @@ impl FlowCollector {
         let entries = counters
             .iter()
             .map(|(&key, current)| {
-                let delta = self
-                    .previous
-                    .as_ref()
-                    .map_or(TrafficStats::default(), |previous| {
+                let traffic = match &self.previous {
+                    Some(previous) => {
                         // An evicted and reinserted key starts a new counter series.
                         let baseline = previous
                             .get(&key)
                             .filter(|old| old.first_seen == current.first_seen)
-                            .map(|old| TrafficStats {
-                                packets: old.packets,
-                                bytes: old.bytes,
-                            })
+                            .copied()
                             .unwrap_or_default();
-                        counter_delta(
-                            TrafficStats {
-                                packets: current.packets,
-                                bytes: current.bytes,
-                            },
-                            baseline,
-                        )
-                    });
-                tracked_packets = tracked_packets.saturating_add(delta.packets);
+                        Directional {
+                            ingress: counter_delta(current.ingress, baseline.ingress),
+                            egress: counter_delta(current.egress, baseline.egress),
+                        }
+                    }
+                    None => Directional::default(),
+                };
+                tracked_packets = tracked_packets.saturating_add(traffic.total().packets);
                 FlowEntry {
                     key,
                     counters: *current,
-                    traffic: delta,
+                    traffic,
                     activity: self.activity.classify(monotonic_now, current.last_seen),
                 }
             })
             .collect();
-        // The flow and ingress maps can observe concurrent updates at different times.
+        // The flow and interface maps can observe concurrent updates at different times.
         let interval_packets = total_packets
             .saturating_sub(self.total_packets)
             .max(tracked_packets);
@@ -204,7 +198,7 @@ pub(super) struct FlowSample {
 struct FlowEntry {
     key: FlowKey,
     counters: skarn_flow_stats,
-    traffic: TrafficStats,
+    traffic: Directional<TrafficStats>,
     activity: Activity,
 }
 
@@ -212,8 +206,8 @@ struct FlowEntry {
 pub(super) struct FlowDetail {
     pub(super) key: FlowKey,
     pub(super) counters: skarn_flow_stats,
-    pub(super) packets: u64,
-    pub(super) rate: TrafficRate,
+    pub(super) packets: Directional<u64>,
+    pub(super) rate: Directional<TrafficRate>,
     pub(super) share: f64,
     pub(super) activity: Activity,
     /// Monotonic time of the sample, comparable with the counter timestamps.
@@ -230,7 +224,7 @@ enum Label {
 struct FlowRow {
     label: Label,
     count: usize,
-    traffic: TrafficStats,
+    traffic: Directional<TrafficStats>,
     activity: Activity,
 }
 
@@ -244,9 +238,11 @@ impl FlowSample {
         Some(FlowDetail {
             key,
             counters: entry.counters,
-            packets: entry.traffic.packets,
-            rate: calculate_rate(entry.traffic, self.elapsed),
-            share: packet_share(entry.traffic.packets, self.interval_packets),
+            packets: Directional::from_fn(|direction| entry.traffic[direction].packets),
+            rate: Directional::from_fn(|direction| {
+                calculate_rate(entry.traffic[direction], self.elapsed)
+            }),
+            share: packet_share(entry.traffic.total().packets, self.interval_packets),
             activity: entry.activity,
             sampled_at: self.sampled_at,
         })
@@ -267,34 +263,34 @@ impl FlowSample {
                         activity: entry.activity,
                     })
                     .collect::<Vec<_>>(),
-                Group::Source | Group::Destination => {
+                Group::Remote | Group::Local => {
                     let mut groups = HashMap::<IpAddr, FlowRow>::new();
                     for entry in entries {
                         let ip = match group {
-                            Group::Source => entry.key.source.ip(),
-                            _ => entry.key.destination.ip(),
+                            Group::Remote => entry.key.remote.ip(),
+                            _ => entry.key.local.ip(),
                         };
                         let row = groups.entry(ip).or_insert(FlowRow {
                             label: Label::Address(ip),
                             count: 0,
-                            traffic: TrafficStats::default(),
+                            traffic: Directional::default(),
                             activity: entry.activity,
                         });
                         row.count += 1;
-                        row.traffic.bytes = row.traffic.bytes.saturating_add(entry.traffic.bytes);
-                        row.traffic.packets =
-                            row.traffic.packets.saturating_add(entry.traffic.packets);
+                        for direction in Direction::BOTH {
+                            let (total, traffic) =
+                                (&mut row.traffic[direction], entry.traffic[direction]);
+                            total.bytes = total.bytes.saturating_add(traffic.bytes);
+                            total.packets = total.packets.saturating_add(traffic.packets);
+                        }
                         row.activity = row.activity.max(entry.activity);
                     }
                     groups.into_values().collect()
                 }
             };
             rows.sort_unstable_by_key(|row| {
-                (
-                    Reverse(row.traffic.bytes),
-                    Reverse(row.traffic.packets),
-                    row.label,
-                )
+                let total = row.traffic.total();
+                (Reverse(total.bytes), Reverse(total.packets), row.label)
             });
             rows
         })
@@ -344,8 +340,8 @@ impl FlowList {
         };
         rows.iter()
             .filter(|row| match (row.label, self.group) {
-                (Label::Flow(key), Group::Destination) => key.destination.ip() == ip,
-                (Label::Flow(key), _) => key.source.ip() == ip,
+                (Label::Flow(key), Group::Local) => key.local.ip() == ip,
+                (Label::Flow(key), _) => key.remote.ip() == ip,
                 (Label::Address(_), _) => false,
             })
             .copied()
@@ -429,7 +425,47 @@ impl FlowList {
     }
 }
 
-/// Longest `TCP address:port→address:port`, which fits beside the metrics in 80 columns.
+#[derive(Clone, Copy)]
+enum Metric {
+    Bandwidth(Direction),
+    Packets,
+    Share,
+}
+
+impl Metric {
+    fn title(self) -> String {
+        match self {
+            Self::Bandwidth(direction) => format!("{} Mbps", direction.label()),
+            Self::Packets => "PPS".to_owned(),
+            Self::Share => "SHARE".to_owned(),
+        }
+    }
+
+    fn color(self) -> Color {
+        match self {
+            Self::Bandwidth(_) => theme::BANDWIDTH,
+            Self::Packets => theme::PACKETS,
+            Self::Share => Color::Reset,
+        }
+    }
+
+    fn value(self, row: &FlowRow, sample: &FlowSample) -> String {
+        let total = row.traffic.total();
+        match self {
+            Self::Bandwidth(direction) => {
+                let rate = calculate_rate(row.traffic[direction], sample.elapsed);
+                format!("{:.2}", rate.mbps)
+            }
+            Self::Packets => format!("{:.0}", calculate_rate(total, sample.elapsed).pps),
+            Self::Share => {
+                let share = packet_share(total.packets, sample.interval_packets);
+                format!("{share:.1}%")
+            }
+        }
+    }
+}
+
+/// Longest `TCP address:port↔address:port`, which fits beside the metrics in 80 columns.
 const COMPACT_FLOW_WIDTH: u16 = 47;
 
 pub(super) fn render(
@@ -437,12 +473,13 @@ pub(super) fn render(
     area: Rect,
     sample: Option<&FlowSample>,
     list: &mut FlowList,
+    directions: &[Direction],
 ) {
     let group = list.visible_group();
     let spans = if let Some(ip) = list.address {
         let title = match list.group {
-            Group::Destination => "DESTINATION",
-            _ => "SOURCE",
+            Group::Local => "LOCAL",
+            _ => "REMOTE",
         };
         let mut spans = vec![
             theme::section(format!("{title} ")),
@@ -453,7 +490,7 @@ pub(super) fn render(
         spans
     } else {
         let mut spans = theme::shortcuts("[G] Group by  ", Style::new().dim());
-        for (index, label) in ["Source", "Destination", "Flow"].into_iter().enumerate() {
+        for (index, label) in ["Remote", "Local", "Flow"].into_iter().enumerate() {
             spans.push(super::option_label(label, group as usize == index));
             spans.push("  ".into());
         }
@@ -496,23 +533,35 @@ pub(super) fn render(
     };
     // Every row is a single flow in the Flow group, so a count would always be 1.
     let count_column = !matches!(group, Group::Flow);
-    let widths = count_column
+    let (bandwidth_widths, show_packets) = match (count_column, body.width) {
+        (_, 96..) => ([9, 10], true),
+        (true, 82..) | (false, 86..) => ([9, 10], false),
+        // Leaves room for a full IPv6 address.
+        (true, 80..) => ([8, 9], false),
+        _ => ([7, 8], false),
+    };
+    let mut metrics: Vec<_> = directions
+        .iter()
+        .zip(bandwidth_widths)
+        .map(|(&direction, width)| (Metric::Bandwidth(direction), width))
+        .collect();
+    if show_packets || directions.len() == 1 {
+        metrics.push((Metric::Packets, 8));
+    }
+    metrics.push((Metric::Share, 6));
+    let widths: Vec<u16> = count_column
         .then_some(5)
         .into_iter()
-        .chain(match (count_column, body.width) {
-            (true, 82..) | (false, 86..) => [9, 10, 6],
-            // Leaves room for a full IPv6 address.
-            (true, 80..) => [8, 9, 6],
-            _ => [7, 8, 6],
-        });
+        .chain(metrics.iter().map(|(_, width)| *width))
+        .collect();
     let (title, minimum) = match group {
-        Group::Source => ("SOURCE", 15),
-        Group::Destination => ("DESTINATION", 15),
+        Group::Remote => ("REMOTE", 15),
+        Group::Local => ("LOCAL", 15),
         Group::Flow => ("FLOW", 25),
     };
     let mut label_width = body
         .width
-        .saturating_sub(widths.clone().map(|width| width + 1).sum());
+        .saturating_sub(widths.iter().map(|width| width + 1).sum());
     let state_column = label_width >= minimum + 9;
     if state_column {
         label_width -= 9;
@@ -536,7 +585,7 @@ pub(super) fn render(
     let header = Row::new(
         std::iter::once(Cell::from(title))
             .chain(count_column.then(|| right("FLOWS")))
-            .chain([right("Mbps"), right("PPS"), right("SHARE")])
+            .chain(metrics.iter().map(|(metric, _)| right(metric.title())))
             .chain(state_column.then(|| right("STATE"))),
     )
     .fg(theme::ACCENT)
@@ -550,12 +599,15 @@ pub(super) fn render(
                 used <= available
             })
             .map(|(index, row)| {
-                let traffic = calculate_rate(row.traffic, sample.elapsed);
-                let share = packet_share(row.traffic.packets, sample.interval_packets);
                 // Cell colors would leave gaps in the highlight of the selected row.
                 let highlighted = selected == Some(index);
-                let color = |cell: Cell<'static>, color| {
-                    if highlighted { cell } else { cell.fg(color) }
+                let cell = |metric: Metric| {
+                    let cell = right(metric.value(row, sample));
+                    if highlighted {
+                        cell
+                    } else {
+                        cell.fg(metric.color())
+                    }
                 };
                 let state = || {
                     let style = if highlighted {
@@ -572,11 +624,7 @@ pub(super) fn render(
                 let display = Row::new(
                     std::iter::once(Cell::from(label))
                         .chain(count_column.then(|| right(row.count.to_string())))
-                        .chain([
-                            color(right(format!("{:.2}", traffic.mbps)), theme::BANDWIDTH),
-                            color(right(format!("{:.0}", traffic.pps)), theme::PACKETS),
-                            right(format!("{share:.1}%")),
-                        ])
+                        .chain(metrics.iter().map(|(metric, _)| cell(*metric)))
                         .chain(state_column.then(|| Cell::from(state().right_aligned()))),
                 )
                 .height(heights[index]);
@@ -615,7 +663,7 @@ pub(super) fn render(
 
 fn label_height(label: Label, width: u16) -> u16 {
     match label {
-        Label::Flow(key) if key.source.is_ipv6() || width < COMPACT_FLOW_WIDTH => 2,
+        Label::Flow(key) if key.local.is_ipv6() || width < COMPACT_FLOW_WIDTH => 2,
         _ => 1,
     }
 }
@@ -626,22 +674,22 @@ fn label_text(label: Label, width: u16) -> Text<'static> {
     match label {
         Label::Address(ip) => shorten(&ip.to_string(), width).into(),
         Label::Flow(FlowKey {
-            source,
-            destination,
+            local,
+            remote,
             protocol,
         }) => {
             let protocol = protocol_name(protocol);
             if height == 1 {
-                let text = format!("{protocol} {source} → {destination}");
+                let text = format!("{protocol} {local} ↔ {remote}");
                 if text.chars().count() > width {
-                    format!("{protocol} {source}→{destination}").into()
+                    format!("{protocol} {local}↔{remote}").into()
                 } else {
                     text.into()
                 }
             } else {
                 Text::from(vec![
-                    Line::from(format!("{protocol} {}", endpoint(source, width, 4))),
-                    Line::from(format!("  → {}", endpoint(destination, width, 4))),
+                    Line::from(format!("{protocol} {}", endpoint(local, width, 4))),
+                    Line::from(format!("  ↔ {}", endpoint(remote, width, 4))),
                 ])
             }
         }
@@ -681,25 +729,25 @@ fn right(value: impl Into<String>) -> Cell<'static> {
 mod tests {
     use super::*;
 
-    fn key(source: u8, port: u16, destination: u8, protocol: u8) -> FlowKey {
+    fn key(remote: u8, port: u16, local: u8, protocol: u8) -> FlowKey {
         FlowKey {
-            source: SocketAddr::from(([192, 0, 2, source], port)),
-            destination: SocketAddr::from(([198, 51, 100, destination], 443)),
+            local: SocketAddr::from(([198, 51, 100, local], 443)),
+            remote: SocketAddr::from(([192, 0, 2, remote], port)),
             protocol,
         }
     }
 
     fn counters(first_seen: u64, packets: u64, bytes: u64) -> skarn_flow_stats {
         skarn_flow_stats {
-            packets,
-            bytes,
+            ingress: TrafficStats { packets, bytes },
+            egress: TrafficStats::default(),
             first_seen,
             last_seen: first_seen,
         }
     }
 
     #[test]
-    fn groups_interval_deltas_and_keeps_the_full_ingress_as_the_share_base() {
+    fn groups_interval_deltas_and_keeps_the_full_traffic_as_the_share_base() {
         let started = Instant::now();
         let mut collector = FlowCollector::new(started, ActivityLimits::new(5, 30).unwrap());
         let first = key(1, 2000, 1, 6);
@@ -735,34 +783,31 @@ mod tests {
             )
             .unwrap();
 
-        let sources = sample.rows(Group::Source, false);
-        assert_eq!(sources.len(), 2);
-        assert!(sources[0].label == Label::Address(first.source.ip()));
+        let remotes = sample.rows(Group::Remote, false);
+        assert_eq!(remotes.len(), 2);
+        assert!(remotes[0].label == Label::Address(first.remote.ip()));
         assert_eq!(
             (
-                sources[0].count,
-                sources[0].traffic.packets,
-                sources[0].traffic.bytes
+                remotes[0].count,
+                remotes[0].traffic.total().packets,
+                remotes[0].traffic.total().bytes
             ),
             (2, 6, 375_000)
         );
-        let rate = calculate_rate(sources[0].traffic, sample.elapsed);
+        let rate = calculate_rate(remotes[0].traffic.total(), sample.elapsed);
         assert_eq!((rate.mbps, rate.pps), (1.5, 3.0));
         assert_eq!(
-            packet_share(sources[0].traffic.packets, sample.interval_packets),
+            packet_share(remotes[0].traffic.total().packets, sample.interval_packets),
             30.0
         );
 
-        let destinations = sample.rows(Group::Destination, false);
-        assert!(destinations[0].label == Label::Address(first.destination.ip()));
-        assert_eq!(
-            (destinations[0].count, destinations[0].traffic.packets),
-            (2, 5)
-        );
+        let locals = sample.rows(Group::Local, false);
+        assert!(locals[0].label == Label::Address(first.local.ip()));
+        assert_eq!((locals[0].count, locals[0].traffic.total().packets), (2, 5));
         let flows = sample.rows(Group::Flow, false);
         assert_eq!(flows.len(), 3);
         assert!(flows[1].label == Label::Flow(recreated));
-        assert_eq!((flows[1].count, flows[1].traffic.packets), (1, 2));
+        assert_eq!((flows[1].count, flows[1].traffic.total().packets), (1, 2));
     }
 
     #[test]
@@ -799,8 +844,11 @@ mod tests {
                 Duration::from_secs(3),
             )
             .unwrap();
-        assert_eq!(sample.rows(Group::Source, false)[0].count, 1);
-        assert_eq!(sample.rows(Group::Source, false)[0].traffic.packets, 0);
+        assert_eq!(sample.rows(Group::Remote, false)[0].count, 1);
+        assert_eq!(
+            sample.rows(Group::Remote, false)[0].traffic.total().packets,
+            0
+        );
         let sample = collector
             .sample(
                 input(13),
@@ -809,7 +857,10 @@ mod tests {
                 Duration::from_secs(4),
             )
             .unwrap();
-        assert_eq!(sample.rows(Group::Source, false)[0].traffic.packets, 1);
+        assert_eq!(
+            sample.rows(Group::Remote, false)[0].traffic.total().packets,
+            1
+        );
         assert_eq!(sample.interval_packets, 5);
     }
 
@@ -840,14 +891,14 @@ mod tests {
                 Duration::from_secs(100),
             )
             .unwrap();
-        for group in [Group::Source, Group::Destination] {
+        for group in [Group::Remote, Group::Local] {
             let visible = sample.rows(group, false);
             assert_eq!(visible.len(), 2);
             assert_eq!(
                 (
                     visible[0].count,
                     visible[0].activity,
-                    visible[0].traffic.packets
+                    visible[0].traffic.total().packets
                 ),
                 (2, Activity::Active, 15)
             );
@@ -855,7 +906,11 @@ mod tests {
             let all = sample.rows(group, true);
             assert_eq!(all.len(), 3);
             assert_eq!(
-                (all[0].count, all[0].activity, all[0].traffic.packets),
+                (
+                    all[0].count,
+                    all[0].activity,
+                    all[0].traffic.total().packets
+                ),
                 (3, Activity::Active, 18)
             );
             assert!(all.iter().any(|row| row.activity == Activity::Inactive));
@@ -877,7 +932,7 @@ mod tests {
         assert_eq!(all.len(), 5);
         assert!(
             all.iter()
-                .all(|row| row.activity == Activity::Inactive && row.traffic.packets == 0)
+                .all(|row| row.activity == Activity::Inactive && row.traffic.total().packets == 0)
         );
     }
 
@@ -906,11 +961,11 @@ mod tests {
 
     #[test]
     fn shows_the_longest_flow_on_one_line_in_80_columns() {
-        let short = "TCP 10.0.0.1:1001 → 192.0.2.1:443";
-        let flow = |source: &str, destination: &str| {
+        let short = "TCP 10.0.0.1:1001 ↔ 192.0.2.1:443";
+        let flow = |local: &str, remote: &str| {
             Label::Flow(FlowKey {
-                source: source.parse().unwrap(),
-                destination: destination.parse().unwrap(),
+                local: local.parse().unwrap(),
+                remote: remote.parse().unwrap(),
                 protocol: 6,
             })
         };
@@ -919,23 +974,23 @@ mod tests {
 
         let longest = flow("255.255.255.255:65535", "255.255.255.255:65535");
         let compact = text(longest);
-        assert_eq!(compact, "TCP 255.255.255.255:65535→255.255.255.255:65535");
+        assert_eq!(compact, "TCP 255.255.255.255:65535↔255.255.255.255:65535");
         assert_eq!(compact.chars().count(), usize::from(COMPACT_FLOW_WIDTH));
     }
 
     #[test]
     fn shortens_only_long_ipv6_addresses_and_keeps_the_port() {
-        let flow = |source: &str| {
+        let flow = |local: &str| {
             Label::Flow(FlowKey {
-                source: source.parse().unwrap(),
-                destination: "[2001:db8::1]:443".parse().unwrap(),
+                local: local.parse().unwrap(),
+                remote: "[2001:db8::1]:443".parse().unwrap(),
                 protocol: 6,
             })
         };
         let text = |label| label_text(label, COMPACT_FLOW_WIDTH).to_string();
         assert_eq!(
             text(flow("[2001:db8::2]:40000")),
-            "TCP [2001:db8::2]:40000\n  → [2001:db8::1]:443"
+            "TCP [2001:db8::2]:40000\n  ↔ [2001:db8::1]:443"
         );
         let long = text(flow("[2804:14c:65a1:4f2a:8d3c:1f2e:9b7a:c4d1]:52344"));
         let first = long.lines().next().unwrap();

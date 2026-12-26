@@ -17,17 +17,17 @@ flow_record_last_seen(struct skarn_flow_stats *stats, __u64 now) {
 }
 
 static __always_inline void flow_record_packet(void *flows, const void *key,
-                                               __u64 packet_bytes) {
+                                               const struct frame *frame) {
   __u64 now = bpf_ktime_get_ns();
   struct skarn_flow_stats *stats = bpf_map_lookup_elem(flows, key);
 
   if (!stats) {
     struct skarn_flow_stats initial = {
-        .packets = 1,
-        .bytes = packet_bytes,
         .first_seen = now,
         .last_seen = now,
     };
+    *traffic_in(frame->direction, &initial.ingress, &initial.egress) =
+        frame->traffic;
     if (bpf_map_update_elem(flows, key, &initial, BPF_NOEXIST) == 0)
       return;
 
@@ -37,7 +37,9 @@ static __always_inline void flow_record_packet(void *flows, const void *key,
       return;
   }
 
-  __sync_fetch_and_add(&stats->packets, 1);
-  __sync_fetch_and_add(&stats->bytes, packet_bytes);
+  struct traffic_stats *traffic =
+      traffic_in(frame->direction, &stats->ingress, &stats->egress);
+  __sync_fetch_and_add(&traffic->packets, frame->traffic.packets);
+  __sync_fetch_and_add(&traffic->bytes, frame->traffic.bytes);
   flow_record_last_seen(stats, now);
 }

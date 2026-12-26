@@ -2,8 +2,8 @@ mod capture;
 mod charts;
 mod flows;
 mod inspector;
-mod protocols;
 mod theme;
+mod traffic;
 
 use std::{
     io::{IsTerminal, stdin, stdout},
@@ -28,13 +28,15 @@ use ratatui::{
 };
 use tokio::runtime::Builder;
 
-use self::capture::PacketLog;
+use self::capture::{PacketLog, wrap};
 use self::charts::TrafficHistory;
 use self::flows::{ActivityLimits, FlowCollector, FlowList, FlowSample};
 use self::inspector::Inspector;
 use crate::{
-    metrics::{Collector, Snapshot, TrafficRate},
-    monitor::{Capture, FlowCounters, FlowKey, IngressStats, Monitor, Packet},
+    metrics::{Collector, Snapshot},
+    monitor::{
+        Capture, Direction, Directional, FlowCounters, FlowKey, InterfaceStats, Monitor, Packet,
+    },
     network::{NetworkInterface, XdpMode},
     pcap,
 };
@@ -71,13 +73,18 @@ pub(crate) fn run(name: &str, flow_active_secs: u64, flow_idle_secs: u64) -> Res
     let mut flow_reader = monitor.flow_reader()?;
     let capture = monitor.capture()?;
     let started = Instant::now();
-    if let Err(error) = monitor.attach_at(index) {
+    if let Err(error) = monitor.attach_ingress(index) {
         ensure!(
             !read_interface()?.has_xdp(),
             "Another XDP program is already attached to {name}. Stop it before running Skarn."
         );
         return Err(error.context(format!("Failed to attach the XDP program to {name}")));
     }
+    // Incoming traffic is still useful on a kernel that cannot show the rest.
+    let egress_error = monitor
+        .attach_egress(index)
+        .err()
+        .map(|error| error.to_string());
     let interface = read_interface()?;
     ensure!(
         interface.index == index,
@@ -86,8 +93,9 @@ pub(crate) fn run(name: &str, flow_active_secs: u64, flow_idle_secs: u64) -> Res
     let overview = Overview {
         started,
         interface: Some(interface),
-        stats: Some(Snapshot::default()),
-        history: TrafficHistory::default(),
+        egress_error,
+        stats: Some(Directional::default()),
+        history: Directional::default(),
         flows: Some(Rc::default()),
         flow_activity,
         inspector: None,
@@ -123,12 +131,23 @@ pub(crate) fn run(name: &str, flow_active_secs: u64, flow_idle_secs: u64) -> Res
 struct Overview {
     started: Instant,
     interface: Option<NetworkInterface>,
-    stats: Option<Snapshot>,
-    history: TrafficHistory,
+    /// Why outgoing traffic is not visible.
+    egress_error: Option<String>,
+    stats: Option<Directional<Snapshot>>,
+    history: Directional<TrafficHistory>,
     flows: Option<Rc<FlowSample>>,
     flow_activity: ActivityLimits,
     inspector: Option<Inspector>,
     packets: Option<PacketLog>,
+}
+
+impl Overview {
+    fn directions(&self) -> &'static [Direction] {
+        match self.egress_error {
+            None => &Direction::BOTH,
+            Some(_) => &[Direction::Ingress],
+        }
+    }
 }
 
 /// The live data and, while paused, the frozen copy on the screen.
@@ -147,12 +166,13 @@ impl Display {
     fn update(
         &mut self,
         elapsed: Duration,
-        stats: Option<Snapshot>,
+        stats: Option<Directional<Snapshot>>,
         flows: Option<Rc<FlowSample>>,
     ) {
         self.live.stats = stats;
         self.live.flows = flows;
-        self.live.history.record(elapsed, stats.map(Into::into));
+        let samples = stats.map(|stats| Directional::from_fn(|direction| stats[direction].into()));
+        TrafficHistory::record_both(&mut self.live.history, elapsed, samples);
         if let Some(inspector) = &mut self.live.inspector {
             inspector.observe(self.live.flows.as_deref(), elapsed);
         }
@@ -169,8 +189,8 @@ impl Display {
         let paused = self.paused.as_mut().map(|(overview, _)| overview);
         for overview in std::iter::once(&mut self.live).chain(paused) {
             overview.flows = overview.stats.and(flows.clone());
-            overview.stats = overview.stats.map(|_| Snapshot::default());
-            overview.history = TrafficHistory::default();
+            overview.stats = overview.stats.map(|_| Directional::default());
+            overview.history = Directional::default();
             if let Some(inspector) = &mut overview.inspector {
                 inspector.reset(overview.flows.as_deref());
             }
@@ -356,12 +376,13 @@ fn run_loop(
     shutdown: &AtomicBool,
     overview: Overview,
     mut read_interface: impl FnMut() -> Option<NetworkInterface>,
-    mut read_stats: impl FnMut() -> Result<(IngressStats, Option<FlowCounters>)>,
+    mut read_stats: impl FnMut() -> Result<(Directional<InterfaceStats>, Option<FlowCounters>)>,
     mut capture: Capture,
 ) -> Result<()> {
     let started = overview.started;
     let index = overview.interface.as_ref().map(|interface| interface.index);
-    let mut collector = Collector::new(IngressStats::default(), started);
+    let mut collectors =
+        Directional::from_fn(|_| Collector::new(InterfaceStats::default(), started));
     let mut flow_collector = FlowCollector::new(started, overview.flow_activity);
     let mut next_refresh = started + REFRESH_INTERVAL;
     let mut redraw = true;
@@ -380,11 +401,14 @@ fn run_loop(
                     let (stats, flows) = read_stats()?;
                     let flows = flow_collector.sample(
                         flows,
-                        stats.total.packets,
+                        total_packets(&stats),
                         Instant::now(),
                         flows::monotonic_now()?,
                     );
-                    (Some(collector.sample(stats)), flows)
+                    let stats = Directional::from_fn(|direction| {
+                        collectors[direction].sample(stats[direction])
+                    });
+                    (Some(stats), flows)
                 }
                 _ => (None, None),
             };
@@ -444,10 +468,12 @@ fn run_loop(
                 {
                     let (baseline, flows) = read_stats()?;
                     let now = Instant::now();
-                    collector.reset(baseline, now);
+                    for direction in Direction::BOTH {
+                        collectors[direction].reset(baseline[direction], now);
+                    }
                     let monotonic_now = flows::monotonic_now()?;
                     let flows =
-                        flow_collector.reset(flows, baseline.total.packets, now, monotonic_now);
+                        flow_collector.reset(flows, total_packets(&baseline), now, monotonic_now);
                     display.reset(flows, monotonic_now);
                     capture.select(display.captured_flow())?;
                     next_refresh = now + REFRESH_INTERVAL;
@@ -519,6 +545,10 @@ fn run_loop(
     Ok(())
 }
 
+fn total_packets(stats: &Directional<InterfaceStats>) -> u64 {
+    stats.ingress.total.packets + stats.egress.total.packets
+}
+
 fn render(
     frame: &mut Frame,
     name: &str,
@@ -533,17 +563,28 @@ fn render(
     }
 
     let width = usize::from(area.width);
+    let directions = overview.directions();
     let mut header = header_lines(name, elapsed, width, nav.tab, paused);
     let mut footer = shortcut_lines(paused, width);
     let fields = if nav.help {
         Some(help_lines())
     } else if nav.tab == Tab::Overview {
         let mut fields = interface_lines(overview.interface.as_ref(), width);
-        fields.extend(ingress_lines(overview.stats, width));
+        if let Some(error) = &overview.egress_error {
+            fields.pop();
+            let notice = format!("Outgoing traffic is not visible: {error}");
+            fields.extend(
+                wrap(&notice, width)
+                    .into_iter()
+                    .map(|line| Line::from(line.fg(theme::WARNING))),
+            );
+            fields.push(Line::default());
+        }
+        fields.extend(traffic::interface_lines(overview.stats, directions, width));
         fields.push(Line::default());
-        fields.extend(charts::lines(&overview.history, elapsed, width));
+        fields.extend(charts::lines(&overview.history, directions, elapsed, width));
         fields.push(Line::default());
-        fields.extend(protocols::lines(overview.stats, width));
+        fields.extend(traffic::protocol_lines(overview.stats, directions, width));
         Some(fields)
     } else if overview.packets.is_some() {
         None
@@ -551,7 +592,7 @@ fn render(
         overview
             .inspector
             .as_ref()
-            .map(|inspector| inspector.lines(elapsed, width))
+            .map(|inspector| inspector.lines(directions, elapsed, width))
     };
     // In a narrow terminal, Flows can use two lines for controls and three for a flow.
     let body_rows = fields.as_ref().map_or(6, |fields| {
@@ -584,7 +625,13 @@ fn render(
     let Some(mut fields) = fields else {
         match &overview.packets {
             Some(packets) => packets.render(frame, body, &mut nav.packet_scroll),
-            None => flows::render(frame, body, overview.flows.as_deref(), &mut nav.flows),
+            None => flows::render(
+                frame,
+                body,
+                overview.flows.as_deref(),
+                &mut nav.flows,
+                directions,
+            ),
         }
         return;
     };
@@ -655,6 +702,8 @@ fn help_lines() -> Vec<Line<'static>> {
         Line::from("in the latest sample.").dim(),
         Line::from("OTHER is ARP and any protocol without a row.").dim(),
         Line::from("FLOWS counts entries included by the filter.").dim(),
+        Line::from("REMOTE and LOCAL are the ends of a flow, seen from here.").dim(),
+        Line::from("A captured OUT packet can be split by the network card.").dim(),
         Line::from("A flow's peak and graphs start when it is opened.").dim(),
     ]
 }
@@ -775,63 +824,6 @@ fn interface_lines(interface: Option<&NetworkInterface>, width: usize) -> Vec<Li
     lines
 }
 
-fn ingress_lines(stats: Option<Snapshot>, width: usize) -> [Line<'static>; 5] {
-    let rate_values = |rate: Option<TrafficRate>| match rate {
-        Some(TrafficRate { mbps, pps }) => (format!("{mbps:.2} Mbps"), format!("{pps:.0} pps")),
-        None => (format!("{UNAVAILABLE} Mbps"), format!("{UNAVAILABLE} pps")),
-    };
-    let totals = match stats {
-        Some(stats) => (
-            format_bytes(stats.bytes),
-            format!("{} packets", stats.packets),
-        ),
-        None => (UNAVAILABLE.to_owned(), format!("{UNAVAILABLE} packets")),
-    };
-    let rows = [
-        ("Current", rate_values(stats.map(|stats| stats.current))),
-        ("Average", rate_values(stats.map(|stats| stats.average))),
-        ("Peak", rate_values(stats.map(|stats| stats.peak))),
-        ("Total", totals),
-    ];
-    let left_width = rows
-        .iter()
-        .map(|(_, (left, _))| left.chars().count())
-        .max()
-        .unwrap_or(0);
-    let [current, average, peak, total] = rows.map(|(label, (left, right))| {
-        let colors = |left: String, gap: &'static str, right: String| {
-            if label == "Total" {
-                [left.into(), gap.into(), right.into()]
-            } else {
-                [
-                    left.fg(theme::BANDWIDTH),
-                    gap.into(),
-                    right.fg(theme::PACKETS),
-                ]
-            }
-        };
-        let mut row = Line::from(format!("{label:<11}").dim());
-        row.extend(colors(
-            format!("{left:<left_width$}"),
-            "    ",
-            right.clone(),
-        ));
-        if row.width() > width {
-            row = Line::from(format!("{label} ").dim());
-            row.extend(colors(left, " ", right));
-        }
-        row
-    });
-
-    [
-        Line::from(theme::section("INGRESS")),
-        current,
-        average,
-        peak,
-        total,
-    ]
-}
-
 fn format_bytes(bytes: u64) -> String {
     let mut value = bytes as f64;
     let mut unit = "B";
@@ -854,7 +846,10 @@ mod tests {
     use ratatui::{Terminal, backend::TestBackend};
 
     use super::*;
-    use crate::metrics::{ProtocolRate, ProtocolRates};
+    use crate::{
+        metrics::{ProtocolRate, ProtocolRates, TrafficRate},
+        monitor::TrafficStats,
+    };
 
     #[test]
     fn updates_ingress_below_the_interface_and_displays_multiple_addresses() -> Result<()> {
@@ -872,8 +867,9 @@ mod tests {
         let mut overview = Overview {
             started: Instant::now(),
             interface: Some(interface),
-            stats: Some(Snapshot::default()),
-            history: TrafficHistory::default(),
+            egress_error: None,
+            stats: Some(Directional::default()),
+            history: Directional::default(),
             flows: Some(Rc::default()),
             flow_activity: ActivityLimits::new(5, 30)?,
             inspector: None,
@@ -891,10 +887,10 @@ mod tests {
                 .all(|value| row.contains(value))
         }));
 
-        overview.stats = Some(Snapshot {
+        let ingress = Snapshot {
             packets: 13,
             bytes: 1 << 30,
-            interval_packets: 3,
+            interval_packets: 5,
             current: TrafficRate {
                 mbps: 8.0,
                 pps: 3.0,
@@ -909,15 +905,25 @@ mod tests {
             },
             protocols: ProtocolRates {
                 tcp: ProtocolRate {
-                    traffic: TrafficRate {
+                    rate: TrafficRate {
                         mbps: 2.0,
                         pps: 3.0,
                     },
-                    share: 25.0,
+                    packets: 2,
                 },
                 ..ProtocolRates::default()
             },
-        });
+        };
+        let egress = Snapshot {
+            packets: 7,
+            interval_packets: 3,
+            current: TrafficRate {
+                mbps: 0.5,
+                pps: 2.0,
+            },
+            ..Snapshot::default()
+        };
+        overview.stats = Some(Directional { ingress, egress });
         terminal.draw(|frame| {
             render(
                 frame,
@@ -936,9 +942,9 @@ mod tests {
         assert!(second.contains("Address    192.0.2.1/24  "));
         assert!(second.contains("           2001:db8:65a1:4f2a:8d3c:1f2e:9b7a:c4d1/64  "));
         assert!(second.contains("fe80::1/64"));
-        assert!(second.find("INTERFACE").unwrap() < second.find("INGRESS").unwrap());
+        assert!(second.find("INTERFACE").unwrap() < second.find("TRAFFIC").unwrap());
         for values in [
-            ["Current", "8.00 Mbps", "3 pps"],
+            ["Current", "8.00 Mbps", "0.50 Mbps"],
             ["Average", "4.00 Mbps", "6 pps"],
             ["Peak", "10.00 Mbps", "9 pps"],
             ["Total", "1.00 GiB", "13 packets"],
@@ -952,9 +958,13 @@ mod tests {
 
         terminal.backend_mut().resize(80, 24);
         for (second, mbps, packets) in [(1, 0.0, 0), (2, 1000.0, 20), (3, 0.0, 4)] {
-            overview.history.record(
+            TrafficHistory::record_both(
+                &mut overview.history,
                 Duration::from_secs(second),
-                Some(charts::TrafficSample { mbps, packets }),
+                Some(Directional::from_fn(|_| charts::TrafficSample {
+                    mbps,
+                    packets,
+                })),
             );
         }
         terminal.draw(|frame| {
@@ -968,14 +978,14 @@ mod tests {
             )
         })?;
         let dashboard = terminal.backend().to_string();
-        let ingress = dashboard.find("INGRESS").unwrap();
+        let ingress = dashboard.find("TRAFFIC").unwrap();
         let bandwidth = dashboard.find("BANDWIDTH").unwrap();
-        let packets = dashboard.find("PACKETS").unwrap();
+        let packets = dashboard.find("PACKETS IN").unwrap();
         assert!(ingress < bandwidth && bandwidth < packets);
-        assert_eq!(dashboard.matches("Last 60s").count(), 2);
-        assert!(dashboard.contains("1G ┤"));
-        assert!(dashboard.contains("╭╮"));
-        assert!(dashboard.contains("█▂"));
+        assert_eq!(dashboard.matches("Last 60s").count(), 4);
+        assert!(dashboard.matches("1G ┤").count() == 2);
+        assert!(dashboard.contains("╭"));
+        assert!(dashboard.contains("█"));
         let protocols = dashboard.find("PROTOCOL").unwrap();
         let footer = dashboard.find("[Q] Quit").unwrap();
         assert!(packets < protocols && protocols < footer);
@@ -989,6 +999,16 @@ mod tests {
         assert!(dashboard.contains("OTHER"));
         assert!(dashboard.contains("[Overview]      Flows"));
         assert!(dashboard.contains("[Q] Quit  [P] Pause  [R] Reset stats  [?] Help"));
+
+        // Without egress, only the incoming side and the reason are shown.
+        overview.egress_error = Some("it needs Linux 6.6 or later".to_owned());
+        terminal.draw(|frame| render(frame, "eth0", Duration::ZERO, &overview, &mut nav, false))?;
+        let ingress_only = terminal.backend().to_string();
+        assert!(
+            ingress_only.contains("Outgoing traffic is not visible: it needs Linux 6.6 or later")
+        );
+        assert!(ingress_only.contains("8.00 Mbps") && !ingress_only.contains("0.50 Mbps"));
+        assert!(!ingress_only.contains("OUT"));
 
         nav.help = true;
         terminal.draw(|frame| {
@@ -1018,26 +1038,32 @@ mod tests {
                 [
                     (
                         crate::monitor::FlowKey {
-                            source: "10.0.0.250:40000".parse()?,
-                            destination: "192.0.2.1:443".parse()?,
+                            remote: "10.0.0.250:40000".parse()?,
+                            local: "192.0.2.1:443".parse()?,
                             protocol: 6,
                         },
                         crate::bpf::types::skarn_flow_stats {
-                            packets: 8_421,
-                            bytes: 5_288_750,
+                            ingress: TrafficStats {
+                                packets: 8_421,
+                                bytes: 5_288_750,
+                            },
+                            egress: TrafficStats::default(),
                             first_seen: 1,
                             last_seen: sampled_at.as_nanos() as u64,
                         },
                     ),
                     (
                         crate::monitor::FlowKey {
-                            source: "10.0.0.99:41000".parse()?,
-                            destination: "192.0.2.99:443".parse()?,
+                            remote: "10.0.0.99:41000".parse()?,
+                            local: "192.0.2.99:443".parse()?,
                             protocol: 17,
                         },
                         crate::bpf::types::skarn_flow_stats {
-                            packets: 1,
-                            bytes: 64,
+                            ingress: TrafficStats {
+                                packets: 1,
+                                bytes: 64,
+                            },
+                            egress: TrafficStats::default(),
                             first_seen: 1,
                             last_seen: 1,
                         },
@@ -1052,8 +1078,9 @@ mod tests {
         let overview = Overview {
             started,
             interface: None,
+            egress_error: None,
             stats: None,
-            history: TrafficHistory::default(),
+            history: Directional::default(),
             flows,
             flow_activity,
             inspector: None,
@@ -1063,9 +1090,9 @@ mod tests {
         let mut nav = Navigation::default();
         nav.toggle_tab();
         for (selected, column, address) in [
-            ("[Source]", "SOURCE", "10.0.0.250"),
-            ("[Destination]", "DESTINATION", "192.0.2.1"),
-            ("[Flow]", "FLOW", "TCP 10.0.0.250:40000"),
+            ("[Remote]", "REMOTE", "10.0.0.250"),
+            ("[Local]", "LOCAL", "192.0.2.1"),
+            ("[Flow]", "FLOW", "TCP 192.0.2.1:443"),
         ] {
             terminal.draw(|frame| {
                 render(
@@ -1089,19 +1116,19 @@ mod tests {
             assert!(screen.contains("[A] Show inactive"));
             assert!(!screen.contains("10.0.0.99") && !screen.contains("192.0.2.99"));
             assert!(screen.lines().any(|line| {
-                [column, "Mbps", "PPS", "SHARE", "STATE"]
+                [column, "IN Mbps", "OUT Mbps", "SHARE", "STATE"]
                     .iter()
                     .all(|field| line.contains(field))
                     && line.contains("FLOWS") == (column != "FLOW")
             }));
             assert!(screen.lines().any(|line| {
-                [address, "42.31", "8421", "52.1%", "ACTIVE"]
+                [address, "42.31", "0.00", "52.1%", "ACTIVE"]
                     .iter()
                     .all(|field| line.contains(field))
             }));
             nav.flows.next_group();
         }
-        assert!(terminal.backend().to_string().contains("192.0.2.1:443"));
+        assert!(terminal.backend().to_string().contains("10.0.0.250:40000"));
         nav.flows.toggle_inactive();
         terminal.draw(|frame| {
             render(
@@ -1125,11 +1152,15 @@ mod tests {
 
     #[test]
     fn marks_metrics_unavailable_when_the_interface_is_unavailable() {
-        let [_, current, _, _, total] = ingress_lines(None, 64);
-        assert!(current.to_string().contains("— Mbps"));
-        assert!(current.to_string().contains("— pps"));
-        assert!(total.to_string().starts_with("Total      —"));
-        assert!(total.to_string().contains("— packets"));
+        let [_, current, _, _, total] = &traffic::interface_lines(None, &Direction::BOTH, 64)[..]
+        else {
+            panic!("expected a header and four rows");
+        };
+        for (line, label) in [(current, "Current"), (total, "Total")] {
+            let line = line.to_string();
+            assert!(line.starts_with(label));
+            assert_eq!(line.matches(UNAVAILABLE).count(), 4);
+        }
     }
 
     const SECOND: u64 = 1_000_000_000;
@@ -1155,8 +1186,9 @@ mod tests {
                     live: Overview {
                         started,
                         interface: None,
-                        stats: Some(Snapshot::default()),
-                        history: TrafficHistory::default(),
+                        egress_error: None,
+                        stats: Some(Directional::default()),
+                        history: Directional::default(),
                         flows: None,
                         flow_activity,
                         inspector: None,
@@ -1174,13 +1206,16 @@ mod tests {
                 .map(|&(port, first_seen, packets)| {
                     (
                         crate::monitor::FlowKey {
-                            source: ([10, 0, 0, 1], port).into(),
-                            destination: ([192, 0, 2, 1], 443).into(),
+                            remote: ([10, 0, 0, 1], port).into(),
+                            local: ([192, 0, 2, 1], 443).into(),
                             protocol: 6,
                         },
                         crate::bpf::types::skarn_flow_stats {
-                            packets,
-                            bytes: packets * 1000,
+                            ingress: TrafficStats {
+                                packets,
+                                bytes: packets * 1000,
+                            },
+                            egress: TrafficStats::default(),
                             first_seen: first_seen * SECOND,
                             last_seen: second * SECOND,
                         },
@@ -1195,7 +1230,8 @@ mod tests {
             let flows = self
                 .collector
                 .sample(Some(Self::counters(second, flows)), 0, now, time);
-            self.display.update(time, Some(Snapshot::default()), flows);
+            self.display
+                .update(time, Some(Directional::default()), flows);
         }
 
         fn screen(&mut self, width: u16, height: u16) -> Result<Terminal<TestBackend>> {
@@ -1268,14 +1304,13 @@ mod tests {
         feed.sample(2, &[(1001, 1, 3000)]);
         let screen = feed.text()?;
         for value in [
-            "TCP 10.0.0.1:1001 → 192.0.2.1:443  ACTIVE",
-            "Packets      3000",
-            "2.86 MiB",
-            "1000 B",
-            "Current   16.00 Mbps  2000 pps",
-            "Average   24.00 Mbps  3000 pps",
-            "Peak      16.00 Mbps  2000 pps",
-            "Share     100.0%",
+            "TCP 192.0.2.1:443 ↔ 10.0.0.1:1001  ACTIVE",
+            "First seen 1s ago    Last seen 0s ago    Share 100.0%",
+            "Current    16.00 Mbps   2000 pps",
+            "Average    24.00 Mbps   3000 pps",
+            "Peak       16.00 Mbps   2000 pps",
+            "Total       2.86 MiB    3000 packets",
+            "Avg packet  1000 B ",
             "BANDWIDTH",
             "20M ┤",
         ] {
@@ -1284,20 +1319,20 @@ mod tests {
 
         feed.sample(4, &[(2000, 3, 5)]);
         let screen = feed.text()?;
-        assert!(screen.contains("EVICTED") && screen.contains("Packets      3000"));
-        assert!(screen.contains("Last seen    2s ago") && screen.contains("Current   —"));
+        assert!(screen.contains("EVICTED") && screen.contains(" 3000 packets"));
+        assert!(screen.contains("Last seen 2s ago") && screen.contains("Current        —"));
 
         feed.sample(5, &[(1001, 5, 7)]);
         let screen = feed.text()?;
-        assert!(screen.contains("ACTIVE") && screen.contains("Packets      7 "));
-        assert!(screen.contains("First seen   0s ago"));
+        assert!(screen.contains("ACTIVE") && screen.contains(" 7 packets"));
+        assert!(screen.contains("First seen 0s ago"));
         // The new instance does not inherit the old peak or graph.
-        assert!(screen.contains("Peak      0.06 Mbps  7 pps"));
+        assert!(screen.contains("Peak       0.06 Mbps   7 pps"));
         assert!(!screen.contains("20M ┤"));
 
         feed.display.update(Duration::from_secs(6), None, None);
         let screen = feed.text()?;
-        assert!(screen.contains("UNAVAILABLE") && screen.contains("Packets      7 "));
+        assert!(screen.contains("UNAVAILABLE") && screen.contains(" 7 packets"));
         Ok(())
     }
 
@@ -1309,9 +1344,9 @@ mod tests {
         feed.display.toggle_pause(Duration::from_secs(1));
         feed.sample(2, &[(1001, 1, 3000)]);
         feed.display.enter(&mut feed.nav);
-        assert!(feed.text()?.contains("Packets      1000"));
+        assert!(feed.text()?.contains(" 1000 packets"));
         feed.display.toggle_pause(Duration::from_secs(2));
-        assert!(feed.text()?.contains("Packets      3000"));
+        assert!(feed.text()?.contains(" 3000 packets"));
 
         feed.nav.help = true;
         assert!(feed.display.back(&mut feed.nav));
@@ -1330,8 +1365,8 @@ mod tests {
         feed.display.enter(&mut feed.nav);
         let screen = feed.screen(40, 24)?.backend().to_string();
         for value in [
-            "TCP 10.0.0.1:1001",
-            "→ 192.0.2.1:443",
+            "TCP 192.0.2.1:443",
+            "↔ 10.0.0.1:1001",
             "[Esc] Back",
             "1000 pps",
         ] {
@@ -1359,9 +1394,9 @@ mod tests {
         feed.display.reset(flows, time);
         for _ in 0..2 {
             let screen = feed.text()?;
-            assert!(screen.contains("Packets      4000"));
-            assert!(screen.contains("Current   0.00 Mbps  0 pps"));
-            assert!(screen.contains("Peak      0.00 Mbps  0 pps"));
+            assert!(screen.contains(" 4000 packets"));
+            assert!(screen.contains("Current     0.00 Mbps      0 pps"));
+            assert!(screen.contains("Peak        0.00 Mbps      0 pps"));
             assert!(!screen.contains('─') && !screen.contains('█'));
             feed.display.toggle_pause(time);
         }
@@ -1375,44 +1410,54 @@ mod tests {
         let time = Duration::from_secs(1);
         let mut counters = FlowFeed::counters(1, &[(1001, 1, 30), (1002, 1, 20)]);
         let other = crate::monitor::FlowKey {
-            source: "10.0.0.2:5000".parse()?,
-            destination: "192.0.2.1:443".parse()?,
+            remote: "10.0.0.2:5000".parse()?,
+            local: "192.0.2.1:443".parse()?,
             protocol: 17,
         };
         let stats = *counters.values().next().unwrap();
         counters.insert(
             other,
-            crate::bpf::types::skarn_flow_stats { bytes: 1, ..stats },
+            crate::bpf::types::skarn_flow_stats {
+                ingress: TrafficStats {
+                    bytes: 1,
+                    ..stats.ingress
+                },
+                ..stats
+            },
         );
         let now = feed.display.live.started + time;
         let flows = feed.collector.sample(Some(counters), 0, now, time);
-        feed.display.update(time, Some(Snapshot::default()), flows);
+        feed.display
+            .update(time, Some(Directional::default()), flows);
 
         feed.display.enter(&mut feed.nav);
         assert!(feed.highlighted()?.contains("10.0.0.1 "));
         feed.display.enter(&mut feed.nav);
         let screen = feed.text()?;
-        assert!(screen.contains("SOURCE 10.0.0.1  [Esc] Back"));
+        assert!(screen.contains("REMOTE 10.0.0.1  [Esc] Back"));
         assert!(screen.contains(":1001") && screen.contains(":1002"));
         assert!(!screen.contains("10.0.0.2"));
 
         feed.display.arrow(&mut feed.nav, true);
         feed.display.arrow(&mut feed.nav, true);
         feed.display.enter(&mut feed.nav);
-        assert!(feed.text()?.contains("FLOW  TCP 10.0.0.1:1002"));
+        assert!(
+            feed.text()?
+                .contains("FLOW  TCP 192.0.2.1:443 ↔ 10.0.0.1:1002")
+        );
 
         assert!(feed.display.back(&mut feed.nav));
         assert!(feed.highlighted()?.contains(":1002"));
         assert!(feed.display.back(&mut feed.nav));
         assert!(feed.highlighted()?.contains("10.0.0.1 "));
-        assert!(feed.text()?.contains("[Source]"));
+        assert!(feed.text()?.contains("[Remote]"));
 
-        // The same filter works from the destination group.
+        // The same filter works from the local group.
         feed.nav.flows.next_group();
         feed.display.enter(&mut feed.nav);
         feed.display.enter(&mut feed.nav);
         let screen = feed.text()?;
-        assert!(screen.contains("DESTINATION 192.0.2.1  [Esc] Back"));
+        assert!(screen.contains("LOCAL 192.0.2.1  [Esc] Back"));
         assert!(screen.contains(":1001") && screen.contains("10.0.0.2:5000"));
         Ok(())
     }
@@ -1447,13 +1492,16 @@ mod tests {
         let mut feed = FlowFeed::new()?;
         let time = Duration::from_secs(1);
         let key = crate::monitor::FlowKey {
-            source: "255.255.255.255:65535".parse()?,
-            destination: "255.255.255.255:65535".parse()?,
+            remote: "255.255.255.255:65535".parse()?,
+            local: "255.255.255.255:65535".parse()?,
             protocol: 17,
         };
         let stats = crate::bpf::types::skarn_flow_stats {
-            packets: 12_345_678,
-            bytes: 1_249_998_750,
+            ingress: TrafficStats {
+                packets: 12_345_678,
+                bytes: 1_249_998_750,
+            },
+            egress: TrafficStats::default(),
             first_seen: 0,
             last_seen: SECOND,
         };
@@ -1461,16 +1509,17 @@ mod tests {
         let flows = feed
             .collector
             .sample(Some([(key, stats)].into()), 0, now, time);
-        feed.display.update(time, Some(Snapshot::default()), flows);
+        feed.display
+            .update(time, Some(Directional::default()), flows);
 
         for (width, flow) in [
-            (80, "UDP 255.255.255.255:65535→255.255.255.255:65535 "),
-            (86, "UDP 255.255.255.255:65535 → 255.255.255.255:65535 "),
+            (80, "UDP 255.255.255.255:65535↔255.255.255.255:65535 "),
+            (86, "UDP 255.255.255.255:65535 ↔ 255.255.255.255:65535 "),
         ] {
             let screen = feed.screen(width, 24)?.backend().to_string();
             assert!(
                 screen.lines().any(|line| {
-                    [flow, " 9999.99 ", " 12345678 ", "100.0%", " ACTIVE"]
+                    [flow, "9999.99 ", " 0.00 ", "100.0%", " ACTIVE"]
                         .iter()
                         .all(|value| line.contains(value))
                 }),
@@ -1480,7 +1529,7 @@ mod tests {
         Ok(())
     }
 
-    fn packet(milliseconds: u64, flags: u8, payload: u16) -> Packet {
+    fn packet(milliseconds: u64, flags: u8, payload: u32) -> Packet {
         let mut packet =
             crate::monitor::sample_packet(Duration::from_millis(milliseconds), payload);
         packet.tcp.as_mut().unwrap().flags = flags;
@@ -1498,7 +1547,7 @@ mod tests {
         feed.display.toggle_pause(Duration::from_secs(1));
         feed.display
             .open_packets(&mut feed.nav, Duration::from_secs(2));
-        assert_eq!(feed.display.captured_flow().unwrap().source.port(), 1001);
+        assert_eq!(feed.display.captured_flow().unwrap().remote.port(), 1001);
         assert!(feed.text()?.contains("Waiting for packets"));
         Ok(feed)
     }
@@ -1510,7 +1559,7 @@ mod tests {
         assert!(feed.display.record_packets(&mut feed.nav, &packets, 12));
         assert!(!feed.display.record_packets(&mut feed.nav, &[], 12));
         let screen = feed.text()?;
-        assert!(screen.contains("PACKETS  TCP 10.0.0.1:1001 → 192.0.2.1:443"));
+        assert!(screen.contains("PACKETS  TCP 192.0.2.1:443 ↔ 10.0.0.1:1001"));
         assert!(screen.contains("Captured 2  Missed 12"));
         let rows: Vec<_> = screen
             .lines()
@@ -1536,7 +1585,7 @@ mod tests {
     #[test]
     fn packet_view_keeps_its_place_and_honors_pause_reset_and_escape() -> Result<()> {
         let mut feed = packet_feed()?;
-        let batch = |range: std::ops::Range<u16>| -> Vec<_> {
+        let batch = |range: std::ops::Range<u32>| -> Vec<_> {
             range.map(|id| packet(2000, 0x10, id)).collect()
         };
         feed.display
@@ -1545,7 +1594,7 @@ mod tests {
         assert!(screen.contains("Captured 1100  Showing the last 1000"));
         let first = |screen: &str| {
             let row = screen.lines().find(|line| line.contains("64240")).unwrap();
-            row.split_whitespace().nth(4).unwrap().to_owned()
+            row.split_whitespace().nth(5).unwrap().to_owned()
         };
         assert_eq!(first(&screen), "1199");
         feed.display.arrow(&mut feed.nav, true);
@@ -1593,7 +1642,7 @@ mod tests {
         feed.display.toggle_pause(Duration::from_secs(3));
         feed.display.record_packets(&mut feed.nav, &packets, 0);
         feed.display.save_packets(&directory, Duration::ZERO);
-        let name = "skarn-tcp-10.0.0.1_1001-192.0.2.1_443.pcap";
+        let name = "skarn-tcp-192.0.2.1_443-10.0.0.1_1001.pcap";
         let file = std::fs::read(directory.join(name));
         std::fs::remove_dir_all(&directory)?;
         // Only the two packets on the paused screen, oldest first.

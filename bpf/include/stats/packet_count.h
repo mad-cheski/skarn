@@ -6,21 +6,21 @@
 #include "common.h"
 #include "maps/stats.h"
 
-static __always_inline struct ingress_stats *
-stats_record_packet(__u64 packet_bytes) {
-  __u32 key = 0;
-  struct ingress_stats *stats = bpf_map_lookup_elem(&packet_count, &key);
+static __always_inline struct interface_stats *
+stats_record_packet(const struct frame *frame) {
+  __u32 key = frame->direction;
+  struct interface_stats *stats = bpf_map_lookup_elem(&packet_count, &key);
 
   if (stats) {
-    stats->total.packets++;
-    stats->total.bytes += packet_bytes;
+    stats->total.packets += frame->traffic.packets;
+    stats->total.bytes += frame->traffic.bytes;
   }
   return stats;
 }
 
-static __always_inline void stats_record_protocol(struct ingress_stats *stats,
+static __always_inline void stats_record_protocol(struct interface_stats *stats,
                                                   __u8 protocol,
-                                                  __u64 packet_bytes) {
+                                                  const struct frame *frame) {
   if (!stats)
     return;
 
@@ -40,6 +40,6 @@ static __always_inline void stats_record_protocol(struct ingress_stats *stats,
     return;
   }
 
-  protocol_stats->packets++;
-  protocol_stats->bytes += packet_bytes;
+  protocol_stats->packets += frame->traffic.packets;
+  protocol_stats->bytes += frame->traffic.bytes;
 }

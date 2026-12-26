@@ -46,8 +46,8 @@ fn create(directory: &Path, flow: FlowKey) -> io::Result<(String, File)> {
     let base = format!(
         "skarn-{}-{}-{}",
         protocol_name(flow.protocol).to_lowercase(),
-        endpoint(flow.source),
-        endpoint(flow.destination)
+        endpoint(flow.local),
+        endpoint(flow.remote)
     );
     for number in 1..=MAX_NAMES {
         let name = match number {
@@ -157,30 +157,30 @@ mod tests {
         let directory = env::temp_dir().join(format!("skarn-pcap-test-{}", std::process::id()));
         fs::create_dir(&directory).unwrap();
         let flow = FlowKey {
-            source: "192.0.2.2:40000".parse().unwrap(),
-            destination: "192.0.2.1:443".parse().unwrap(),
+            remote: "192.0.2.2:40000".parse().unwrap(),
+            local: "192.0.2.1:443".parse().unwrap(),
             protocol: 6,
         };
         let packet = sample_packet(Duration::ZERO, 0);
         let ipv6 = FlowKey {
-            source: "[2001:db8::2]:40000".parse().unwrap(),
-            destination: "[2001:db8::1]:443".parse().unwrap(),
+            remote: "[2001:db8::2]:40000".parse().unwrap(),
+            local: "[2001:db8::1]:443".parse().unwrap(),
             protocol: 17,
         };
         assert_eq!(
             save(&directory, ipv6, [packet].iter(), Duration::ZERO).unwrap(),
-            "skarn-udp-2001-db8--2_40000-2001-db8--1_443.pcap"
+            "skarn-udp-2001-db8--1_443-2001-db8--2_40000.pcap"
         );
         let save = || save(&directory, flow, [packet].iter(), Duration::ZERO);
 
         let first = save().unwrap();
-        assert_eq!(first, "skarn-tcp-192.0.2.2_40000-192.0.2.1_443.pcap");
-        let second = directory.join("skarn-tcp-192.0.2.2_40000-192.0.2.1_443-2.pcap");
+        assert_eq!(first, "skarn-tcp-192.0.2.1_443-192.0.2.2_40000.pcap");
+        let second = directory.join("skarn-tcp-192.0.2.1_443-192.0.2.2_40000-2.pcap");
         let target = directory.join("target");
         symlink(&target, &second).unwrap();
         assert_eq!(
             save().unwrap(),
-            "skarn-tcp-192.0.2.2_40000-192.0.2.1_443-3.pcap"
+            "skarn-tcp-192.0.2.1_443-192.0.2.2_40000-3.pcap"
         );
         assert!(!target.exists());
 

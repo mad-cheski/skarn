@@ -11,10 +11,12 @@ use nix::errno::Errno;
 
 use crate::bpf::types::{flow_key_v4, flow_key_v6, skarn_flow_stats};
 
+/// Both directions of a flow share one key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct FlowKey {
-    pub(crate) source: SocketAddr,
-    pub(crate) destination: SocketAddr,
+    /// Destination of incoming packets and source of outgoing ones.
+    pub(crate) local: SocketAddr,
+    pub(crate) remote: SocketAddr,
     pub(crate) protocol: u8,
 }
 
@@ -23,8 +25,8 @@ impl From<flow_key_v4> for FlowKey {
         let address =
             |ip: u32, port| SocketAddr::new(IpAddr::from(ip.to_ne_bytes()), u16::from_be(port));
         Self {
-            source: address(key.src_ip, key.src_port),
-            destination: address(key.dst_ip, key.dst_port),
+            local: address(key.local_ip, key.local_port),
+            remote: address(key.remote_ip, key.remote_port),
             protocol: key.protocol,
         }
     }
@@ -34,8 +36,8 @@ impl From<flow_key_v6> for FlowKey {
     fn from(key: flow_key_v6) -> Self {
         let address = |ip: [u8; 16], port| SocketAddr::new(IpAddr::from(ip), u16::from_be(port));
         Self {
-            source: address(key.src_ip, key.src_port),
-            destination: address(key.dst_ip, key.dst_port),
+            local: address(key.local_ip, key.local_port),
+            remote: address(key.remote_ip, key.remote_port),
             protocol: key.protocol,
         }
     }

@@ -5,3 +5,4 @@
 #define ETH_P_8021Q 0x8100
 #define ETH_P_8021AD 0x88A8
 #define IPPROTO_ICMPV6 58
+#define IP_MAX_LENGTH 0xFFFF

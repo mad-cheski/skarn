@@ -10,8 +10,8 @@ pub(crate) struct TrafficRate {
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct ProtocolRate {
-    pub(crate) traffic: TrafficRate,
-    pub(crate) share: f64,
+    pub(crate) rate: TrafficRate,
+    pub(crate) packets: u64,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -23,10 +23,12 @@ pub(crate) struct ProtocolRates {
     pub(crate) other: ProtocolRate,
 }
 
+/// Traffic in one direction.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Snapshot {
     pub(crate) packets: u64,
     pub(crate) bytes: u64,
+    /// Packets since the previous sample.
     pub(crate) interval_packets: u64,
     pub(crate) current: TrafficRate,
     pub(crate) average: TrafficRate,

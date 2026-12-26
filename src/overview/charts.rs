@@ -6,10 +6,14 @@ use ratatui::{
 };
 
 use super::theme;
-use crate::metrics::Snapshot;
+use crate::{
+    metrics::Snapshot,
+    monitor::{Direction, Directional},
+};
 
 const WINDOW_SECONDS: usize = 60;
 const BANDWIDTH_HEIGHT: usize = 4;
+const COLUMN_GAP: usize = 4;
 
 #[derive(Clone, Copy)]
 pub(super) struct TrafficSample {
@@ -32,7 +36,7 @@ pub(super) struct TrafficHistory {
 }
 
 impl TrafficHistory {
-    pub(super) fn record(&mut self, elapsed: Duration, sample: Option<TrafficSample>) {
+    fn record(&mut self, elapsed: Duration, sample: Option<TrafficSample>) {
         let second = elapsed.as_secs();
         while self
             .samples
@@ -53,6 +57,16 @@ impl TrafficHistory {
         }
     }
 
+    pub(super) fn record_both(
+        history: &mut Directional<Self>,
+        elapsed: Duration,
+        sample: Option<Directional<TrafficSample>>,
+    ) {
+        for direction in Direction::BOTH {
+            history[direction].record(elapsed, sample.map(|sample| sample[direction]));
+        }
+    }
+
     fn window(&self, elapsed: Duration) -> [Option<TrafficSample>; WINDOW_SECONDS] {
         let mut window = [None; WINDOW_SECONDS];
         for &(second, sample) in &self.samples {
@@ -65,27 +79,69 @@ impl TrafficHistory {
     }
 }
 
+/// Where the second direction starts when both are side by side.
+pub(super) fn second_column(width: usize) -> usize {
+    width.saturating_sub(COLUMN_GAP) / 2 + COLUMN_GAP
+}
+
+/// The directions share the width if each graph stays readable.
 pub(super) fn lines(
-    history: &TrafficHistory,
+    history: &Directional<TrafficHistory>,
+    directions: &[Direction],
+    elapsed: Duration,
+    width: usize,
+) -> Vec<Line<'static>> {
+    const MINIMUM_WIDTH: usize = 30;
+
+    let start = second_column(width);
+    let half = start - COLUMN_GAP;
+    if let &[left, right] = directions
+        && half >= MINIMUM_WIDTH
+    {
+        let left = direction_lines(history, left, elapsed, half);
+        let right = direction_lines(history, right, elapsed, half);
+        return left
+            .into_iter()
+            .zip(right)
+            .map(|(mut left, right)| {
+                if !left.spans.is_empty() {
+                    left.push_span(" ".repeat(start - left.width()));
+                }
+                left.extend(right);
+                left
+            })
+            .collect();
+    }
+    let charts: Vec<_> = directions
+        .iter()
+        .map(|&direction| direction_lines(history, direction, elapsed, width).to_vec())
+        .collect();
+    charts.join(&Line::default())
+}
+
+fn direction_lines(
+    history: &Directional<TrafficHistory>,
+    direction: Direction,
     elapsed: Duration,
     width: usize,
 ) -> [Line<'static>; 8] {
-    let window = history.window(elapsed);
+    let window = history[direction].window(elapsed);
     let [top, upper, lower, bottom] = bandwidth_plot(&window, width);
+    let title = |name, color| chart_title(format!("{name} {}", direction.label()), color, width);
 
     [
-        chart_title("BANDWIDTH", theme::BANDWIDTH, width),
+        title("BANDWIDTH", theme::BANDWIDTH),
         top,
         upper,
         lower,
         bottom,
         Line::default(),
-        chart_title("PACKETS", theme::PACKETS, width),
+        title("PACKETS", theme::PACKETS),
         packet_plot(&window, width),
     ]
 }
 
-fn chart_title(title: &'static str, color: Color, width: usize) -> Line<'static> {
+fn chart_title(title: String, color: Color, width: usize) -> Line<'static> {
     let period = "Last 60s";
     let spacing = width.saturating_sub(title.len() + period.len());
     if spacing == 0 {
@@ -244,7 +300,11 @@ mod tests {
         assert_eq!(window[59].unwrap().packets, 61);
         assert!(window[1..59].iter().all(Option::is_none));
 
-        let visible = lines(&history, Duration::from_secs(61), 20);
+        let history = Directional {
+            ingress: history,
+            egress: TrafficHistory::default(),
+        };
+        let visible = lines(&history, &[Direction::Ingress], Duration::from_secs(61), 20);
         let packets = visible.last().unwrap().to_string();
         assert!(packets.starts_with(" ▁"));
         assert!(packets.ends_with('█'));

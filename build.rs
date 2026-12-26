@@ -3,7 +3,7 @@ use std::{env, path::PathBuf};
 use libbpf_cargo::SkeletonBuilder;
 
 /// Each program serves one use, so it loads only the maps and code it needs.
-const PROGRAMS: [&str; 1] = ["default_xdp"];
+const PROGRAMS: [&str; 1] = ["default"];
 
 fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
