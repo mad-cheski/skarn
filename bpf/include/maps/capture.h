@@ -5,12 +5,15 @@
 
 #include "flow.h"
 
-// The longest Ethernet, IPv4 and TCP headers: 14 + 60 + 60 bytes.
+// The longest Ethernet, IPv4 and TCP headers: 14 + 60 + 60 bytes. With IPv6,
+// this leaves room for 20 bytes of extension headers.
 #define CAPTURE_BYTES 134
 
 struct capture_state {
-  struct flow_key_v4 flow;
-  __u64 active;
+  struct flow_key_v4 flow_v4;
+  struct flow_key_v6 flow_v6;
+  // 4 or 6 selects the flow to compare. 0 stops the capture.
+  __u64 version;
   // Packets of the flow that did not fit in the ring buffer.
   __u64 missed;
 };
@@ -23,7 +26,7 @@ struct captured_packet {
   __u8 padding[2];
 };
 
-_Static_assert(sizeof(struct capture_state) == 32, "Invalid capture state size");
+_Static_assert(sizeof(struct capture_state) == 72, "Invalid capture state size");
 _Static_assert(sizeof(struct captured_packet) == 152,
                "Invalid captured packet size");
 

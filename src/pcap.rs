@@ -2,7 +2,7 @@ use std::{
     env,
     fs::{self, File, OpenOptions},
     io::{self, BufWriter, ErrorKind, Write},
-    net::SocketAddrV4,
+    net::SocketAddr,
     os::unix::fs::{OpenOptionsExt, fchown},
     path::Path,
     time::Duration,
@@ -40,7 +40,9 @@ pub(crate) fn save<'a>(
 
 /// Never replaces a file or follows a link, because Skarn usually runs as root.
 fn create(directory: &Path, flow: FlowKey) -> io::Result<(String, File)> {
-    let endpoint = |address: SocketAddrV4| format!("{}_{}", address.ip(), address.port());
+    // Colons are not valid in file names on every system.
+    let endpoint =
+        |address: SocketAddr| format!("{}_{}", address.ip(), address.port()).replace(':', "-");
     let base = format!(
         "skarn-{}-{}-{}",
         protocol_name(flow.protocol).to_lowercase(),
@@ -160,6 +162,15 @@ mod tests {
             protocol: 6,
         };
         let packet = sample_packet(Duration::ZERO, 0);
+        let ipv6 = FlowKey {
+            source: "[2001:db8::2]:40000".parse().unwrap(),
+            destination: "[2001:db8::1]:443".parse().unwrap(),
+            protocol: 17,
+        };
+        assert_eq!(
+            save(&directory, ipv6, [packet].iter(), Duration::ZERO).unwrap(),
+            "skarn-udp-2001-db8--2_40000-2001-db8--1_443.pcap"
+        );
         let save = || save(&directory, flow, [packet].iter(), Duration::ZERO);
 
         let first = save().unwrap();

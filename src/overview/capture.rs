@@ -9,7 +9,7 @@ use ratatui::{
 };
 
 use super::theme;
-use crate::firewall::{FlowKey, Packet, TcpHeader, protocol_name};
+use crate::firewall::{FlowKey, Network, Packet, TcpHeader, protocol_name};
 
 /// Packets kept for scrolling. Older ones are only counted.
 const HISTORY: usize = 1000;
@@ -62,6 +62,11 @@ const PAYLOAD: Column = column("DATA", 5, |packet, _| {
     (packet.payload.to_string(), theme::BANDWIDTH)
 });
 const TTL: Column = column("TTL", 3, |packet, _| (packet.ttl.to_string(), Color::Reset));
+/// The hop limit, which is the IPv6 name of the TTL.
+const HOPS: Column = Column {
+    title: "HOP",
+    ..TTL
+};
 const SEQUENCE: Column = column("SEQ", 10, |packet, _| {
     tcp_value(packet, |tcp| tcp.sequence.to_string())
 });
@@ -71,26 +76,39 @@ const ACKNOWLEDGMENT: Column = column("ACK", 10, |packet, _| {
 const WINDOW: Column = column("WINDOW", 6, |packet, _| {
     tcp_value(packet, |tcp| tcp.window.to_string())
 });
-const IDENTIFICATION: Column = column("IP ID", 5, |packet, _| {
-    (packet.identification.to_string(), Color::Reset)
+const IDENTIFICATION: Column = column("IP ID", 5, |packet, _| match packet.network {
+    Network::V4 { identification, .. } => (identification.to_string(), Color::Reset),
+    Network::V6 { .. } => empty(),
 });
-const DONT_FRAGMENT: Column = column("DF", 3, |packet, _| {
-    let value = if packet.dont_fragment { "yes" } else { "no" };
-    (value.to_owned(), Color::Reset)
+const DONT_FRAGMENT: Column = column("DF", 3, |packet, _| match packet.network {
+    Network::V4 { dont_fragment, .. } => {
+        let value = if dont_fragment { "yes" } else { "no" };
+        (value.to_owned(), Color::Reset)
+    }
+    Network::V6 { .. } => empty(),
+});
+const FLOW_LABEL: Column = column("LABEL", 7, |packet, _| match packet.network {
+    Network::V6 { flow_label } => (format!("{flow_label:#07x}"), Color::Reset),
+    Network::V4 { .. } => empty(),
 });
 
 /// Ordered by importance. A narrow terminal shows only the first columns.
-const TCP_COLUMNS: &[Column] = &[
-    TIME,
-    BYTES,
-    FLAGS,
-    PAYLOAD,
-    TTL,
-    SEQUENCE,
-    ACKNOWLEDGMENT,
-    WINDOW,
-];
-const UDP_COLUMNS: &[Column] = &[TIME, BYTES, PAYLOAD, TTL, IDENTIFICATION, DONT_FRAGMENT];
+const fn tcp_columns(ttl: Column) -> [Column; 8] {
+    [
+        TIME,
+        BYTES,
+        FLAGS,
+        PAYLOAD,
+        ttl,
+        SEQUENCE,
+        ACKNOWLEDGMENT,
+        WINDOW,
+    ]
+}
+const TCP_V4_COLUMNS: &[Column] = &tcp_columns(TTL);
+const TCP_V6_COLUMNS: &[Column] = &tcp_columns(HOPS);
+const UDP_V4_COLUMNS: &[Column] = &[TIME, BYTES, PAYLOAD, TTL, IDENTIFICATION, DONT_FRAGMENT];
+const UDP_V6_COLUMNS: &[Column] = &[TIME, BYTES, PAYLOAD, HOPS, FLOW_LABEL];
 
 const fn column(
     title: &'static str,
@@ -214,7 +232,11 @@ impl PacketLog {
         heading.push(status);
         if let Some((text, success)) = &self.notice {
             let color = if *success { theme::GOOD } else { theme::BAD };
-            heading.push(Line::from(text.clone().fg(color)));
+            heading.extend(
+                wrap(text, area.width.into())
+                    .into_iter()
+                    .map(|line| Line::from(line.fg(color))),
+            );
         }
 
         let [top, table] =
@@ -222,10 +244,11 @@ impl PacketLog {
                 .areas(area);
         frame.render_widget(Paragraph::new(heading), top);
 
-        let columns = if self.flow.protocol == 6 {
-            TCP_COLUMNS
-        } else {
-            UDP_COLUMNS
+        let columns = match (self.flow.protocol, self.flow.source.is_ipv4()) {
+            (6, true) => TCP_V4_COLUMNS,
+            (6, false) => TCP_V6_COLUMNS,
+            (_, true) => UDP_V4_COLUMNS,
+            (_, false) => UDP_V6_COLUMNS,
         };
         let mut used = 0;
         let fitting = columns
@@ -283,5 +306,53 @@ impl PacketLog {
             };
             frame.render_widget(Paragraph::new("Waiting for packets").dim(), message);
         }
+    }
+}
+
+/// Breaks a message between words, and inside a word only if it is longer than a line.
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut lines = vec![String::new()];
+    for word in text.split(' ') {
+        let line = lines.last_mut().expect("there is always a line");
+        if line.is_empty() {
+            line.push_str(word);
+        } else if line.chars().count() + 1 + word.chars().count() <= width {
+            line.push(' ');
+            line.push_str(word);
+        } else {
+            lines.push(word.to_owned());
+        }
+    }
+    lines
+        .iter()
+        .flat_map(|line| {
+            let characters: Vec<_> = line.chars().collect();
+            characters
+                .chunks(width)
+                .map(|part| part.iter().collect())
+                .collect::<Vec<String>>()
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wraps_messages_between_words_when_possible() {
+        assert_eq!(
+            wrap("Saved 2 packets to a.pcap", 30),
+            ["Saved 2 packets to a.pcap"]
+        );
+        assert_eq!(
+            wrap("Saved 2 packets to a-long-name.pcap", 20),
+            ["Saved 2 packets to", "a-long-name.pcap"]
+        );
+        assert_eq!(
+            wrap("to a-long-name.pcap", 10),
+            ["to", "a-long-nam", "e.pcap"]
+        );
     }
 }

@@ -16,7 +16,7 @@ use crate::bpf;
 
 #[cfg(test)]
 pub(crate) use self::capture::sample_packet;
-pub(crate) use self::capture::{CAPTURE_BYTES, Capture, Packet, TcpHeader};
+pub(crate) use self::capture::{CAPTURE_BYTES, Capture, Network, Packet, TcpHeader};
 pub(crate) use self::flows::{FlowCounters, FlowKey, protocol_name};
 pub(crate) use self::rules::Action;
 pub(crate) use crate::bpf::types::{ingress_stats as IngressStats, traffic_stats as TrafficStats};

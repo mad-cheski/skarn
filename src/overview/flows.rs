@@ -3,7 +3,7 @@ use std::{
     cell::OnceCell,
     cmp::Reverse,
     collections::HashMap,
-    net::Ipv4Addr,
+    net::{IpAddr, SocketAddr},
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -222,7 +222,7 @@ pub(super) struct FlowDetail {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Label {
-    Address(Ipv4Addr),
+    Address(IpAddr),
     Flow(FlowKey),
 }
 
@@ -268,11 +268,11 @@ impl FlowSample {
                     })
                     .collect::<Vec<_>>(),
                 Group::Source | Group::Destination => {
-                    let mut groups = HashMap::<Ipv4Addr, FlowRow>::new();
+                    let mut groups = HashMap::<IpAddr, FlowRow>::new();
                     for entry in entries {
                         let ip = match group {
-                            Group::Source => *entry.key.source.ip(),
-                            _ => *entry.key.destination.ip(),
+                            Group::Source => entry.key.source.ip(),
+                            _ => entry.key.destination.ip(),
                         };
                         let row = groups.entry(ip).or_insert(FlowRow {
                             label: Label::Address(ip),
@@ -306,7 +306,7 @@ impl FlowSample {
 pub(super) struct FlowList {
     group: Group,
     /// Limits the list to the flows of an address opened from the current group.
-    address: Option<Ipv4Addr>,
+    address: Option<IpAddr>,
     show_inactive: bool,
     selected: Option<Label>,
     /// Last row of the selection. Its new occupant is selected if the entry disappears.
@@ -344,8 +344,8 @@ impl FlowList {
         };
         rows.iter()
             .filter(|row| match (row.label, self.group) {
-                (Label::Flow(key), Group::Destination) => *key.destination.ip() == ip,
-                (Label::Flow(key), _) => *key.source.ip() == ip,
+                (Label::Flow(key), Group::Destination) => key.destination.ip() == ip,
+                (Label::Flow(key), _) => key.source.ip() == ip,
                 (Label::Address(_), _) => false,
             })
             .copied()
@@ -405,13 +405,25 @@ impl FlowList {
         Some(row)
     }
 
-    fn scroll_to(&mut self, selected: Option<usize>, rows: usize, visible: usize) {
-        let visible = visible.max(1);
+    /// Scrolls as little as possible to show the selection, without blank space at the end.
+    fn scroll_to(&mut self, selected: Option<usize>, heights: &[u16], available: u16) {
+        // First row to draw so that `last` is the bottom one.
+        let first_above = |last: usize| {
+            let mut used = heights[last];
+            (0..last)
+                .rev()
+                .take_while(|&row| {
+                    used += heights[row];
+                    used <= available
+                })
+                .last()
+                .unwrap_or(last)
+        };
         self.offset = match selected {
             Some(row) => self
                 .offset
-                .min(rows.saturating_sub(visible))
-                .clamp((row + 1).saturating_sub(visible), row),
+                .min(first_above(heights.len() - 1))
+                .clamp(first_above(row), row),
             None => 0,
         };
     }
@@ -484,14 +496,14 @@ pub(super) fn render(
     };
     // Every row is a single flow in the Flow group, so a count would always be 1.
     let count_column = !matches!(group, Group::Flow);
-    let wide = if count_column { 68 } else { 86 };
     let widths = count_column
         .then_some(5)
         .into_iter()
-        .chain(if body.width >= wide {
-            [9, 10, 6]
-        } else {
-            [7, 8, 6]
+        .chain(match (count_column, body.width) {
+            (true, 82..) | (false, 86..) => [9, 10, 6],
+            // Leaves room for a full IPv6 address.
+            (true, 80..) => [8, 9, 6],
+            _ => [7, 8, 6],
         });
     let (title, minimum) = match group {
         Group::Source => ("SOURCE", 15),
@@ -512,16 +524,15 @@ pub(super) fn render(
         );
         return;
     }
-    let label_height = if matches!(group, Group::Flow) && label_width < COMPACT_FLOW_WIDTH {
-        2
-    } else {
-        1
-    };
-    let height = label_height + u16::from(!state_column);
     let rows = list.rows(sample);
-    let visible = usize::from(body.height.saturating_sub(1) / height);
+    let heights: Vec<_> = rows
+        .iter()
+        .map(|row| label_height(row.label, label_width) + u16::from(!state_column))
+        .collect();
+    let available = body.height.saturating_sub(1);
     let selected = list.locate(&rows);
-    list.scroll_to(selected, rows.len(), visible);
+    list.scroll_to(selected, &heights, available);
+    let mut used = 0;
     let header = Row::new(
         std::iter::once(Cell::from(title))
             .chain(count_column.then(|| right("FLOWS")))
@@ -534,7 +545,10 @@ pub(super) fn render(
         rows.iter()
             .enumerate()
             .skip(list.offset)
-            .take(visible)
+            .take_while(|(index, _)| {
+                used += heights[*index];
+                used <= available
+            })
             .map(|(index, row)| {
                 let traffic = calculate_rate(row.traffic, sample.elapsed);
                 let share = packet_share(row.traffic.packets, sample.interval_packets);
@@ -551,7 +565,7 @@ pub(super) fn render(
                     };
                     Line::styled(row.activity.label(), style)
                 };
-                let mut label = label_text(row.label, label_height, label_width);
+                let mut label = label_text(row.label, label_width);
                 if !state_column {
                     label.lines.push(state());
                 }
@@ -565,7 +579,7 @@ pub(super) fn render(
                         ])
                         .chain(state_column.then(|| Cell::from(state().right_aligned()))),
                 )
-                .height(height);
+                .height(heights[index]);
                 if highlighted {
                     display.fg(theme::ACCENT).bold().reversed()
                 } else if row.activity == Activity::Active {
@@ -589,7 +603,7 @@ pub(super) fn render(
             ..body
         };
         let text = if sample.entries.is_empty() {
-            "No IPv4 TCP or UDP flows yet"
+            "No TCP or UDP flows yet"
         } else if list.address.is_some() {
             "No visible flows for this address"
         } else {
@@ -599,9 +613,18 @@ pub(super) fn render(
     }
 }
 
-fn label_text(label: Label, height: u16, width: u16) -> Text<'static> {
+fn label_height(label: Label, width: u16) -> u16 {
     match label {
-        Label::Address(ip) => ip.to_string().into(),
+        Label::Flow(key) if key.source.is_ipv6() || width < COMPACT_FLOW_WIDTH => 2,
+        _ => 1,
+    }
+}
+
+fn label_text(label: Label, width: u16) -> Text<'static> {
+    let height = label_height(label, width);
+    let width = usize::from(width);
+    match label {
+        Label::Address(ip) => shorten(&ip.to_string(), width).into(),
         Label::Flow(FlowKey {
             source,
             destination,
@@ -610,19 +633,44 @@ fn label_text(label: Label, height: u16, width: u16) -> Text<'static> {
             let protocol = protocol_name(protocol);
             if height == 1 {
                 let text = format!("{protocol} {source} → {destination}");
-                if text.chars().count() > usize::from(width) {
+                if text.chars().count() > width {
                     format!("{protocol} {source}→{destination}").into()
                 } else {
                     text.into()
                 }
             } else {
                 Text::from(vec![
-                    Line::from(format!("{protocol} {source}")),
-                    Line::from(format!("→ {destination}")),
+                    Line::from(format!("{protocol} {}", endpoint(source, width, 4))),
+                    Line::from(format!("  → {}", endpoint(destination, width, 4))),
                 ])
             }
         }
     }
+}
+
+/// Formats an address and its port after `used` columns. Only the address is shortened.
+fn endpoint(address: SocketAddr, width: usize, used: usize) -> String {
+    let SocketAddr::V6(v6) = address else {
+        return address.to_string();
+    };
+    let port = v6.port().to_string();
+    let width = width.saturating_sub(used + port.len() + 3);
+    format!("[{}]:{port}", shorten(&v6.ip().to_string(), width))
+}
+
+/// Replaces the middle with an ellipsis if the text is too long.
+fn shorten(text: &str, width: usize) -> String {
+    let characters: Vec<_> = text.chars().collect();
+    if characters.len() <= width {
+        return text.to_owned();
+    }
+    let kept = width.saturating_sub(1);
+    let end = kept / 2;
+    let (first, last) = (
+        &characters[..kept - end],
+        &characters[characters.len() - end..],
+    );
+    first.iter().chain(&['…']).chain(last).collect()
 }
 
 fn right(value: impl Into<String>) -> Cell<'static> {
@@ -631,14 +679,12 @@ fn right(value: impl Into<String>) -> Cell<'static> {
 
 #[cfg(test)]
 mod tests {
-    use std::net::SocketAddrV4;
-
     use super::*;
 
     fn key(source: u8, port: u16, destination: u8, protocol: u8) -> FlowKey {
         FlowKey {
-            source: SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, source), port),
-            destination: SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, destination), 443),
+            source: SocketAddr::from(([192, 0, 2, source], port)),
+            destination: SocketAddr::from(([198, 51, 100, destination], 443)),
             protocol,
         }
     }
@@ -691,7 +737,7 @@ mod tests {
 
         let sources = sample.rows(Group::Source, false);
         assert_eq!(sources.len(), 2);
-        assert!(sources[0].label == Label::Address(*first.source.ip()));
+        assert!(sources[0].label == Label::Address(first.source.ip()));
         assert_eq!(
             (
                 sources[0].count,
@@ -708,7 +754,7 @@ mod tests {
         );
 
         let destinations = sample.rows(Group::Destination, false);
-        assert!(destinations[0].label == Label::Address(*first.destination.ip()));
+        assert!(destinations[0].label == Label::Address(first.destination.ip()));
         assert_eq!(
             (destinations[0].count, destinations[0].traffic.packets),
             (2, 5)
@@ -838,19 +884,24 @@ mod tests {
     #[test]
     fn scrolls_to_the_selection_and_fills_the_list_after_it_shrinks() {
         let mut list = FlowList::default();
-        list.scroll_to(Some(9), 10, 4);
-        assert_eq!(list.offset, 6);
-        list.scroll_to(Some(7), 10, 4);
-        assert_eq!(list.offset, 6);
-        list.scroll_to(Some(2), 10, 4);
-        assert_eq!(list.offset, 2);
-        list.scroll_to(Some(9), 10, 4);
-        list.scroll_to(Some(4), 5, 4);
-        assert_eq!(list.offset, 1);
-        list.scroll_to(Some(1), 5, 0);
-        assert_eq!(list.offset, 1);
-        list.scroll_to(None, 10, 4);
-        assert_eq!(list.offset, 0);
+        let mut offset = |selected, heights: &[u16], available| {
+            list.scroll_to(selected, heights, available);
+            list.offset
+        };
+        let rows = [1; 10];
+        assert_eq!(offset(Some(9), &rows, 4), 6);
+        assert_eq!(offset(Some(7), &rows, 4), 6);
+        assert_eq!(offset(Some(2), &rows, 4), 2);
+        assert_eq!(offset(Some(9), &rows, 4), 6);
+        assert_eq!(offset(Some(4), &rows[..5], 4), 1);
+        assert_eq!(offset(Some(1), &rows[..5], 0), 1);
+        assert_eq!(offset(None, &rows, 4), 0);
+
+        // IPv6 flows take two lines and IPv4 flows take one.
+        let mixed = [2, 1, 2, 2, 1];
+        assert_eq!(offset(Some(3), &mixed, 5), 1);
+        assert_eq!(offset(Some(4), &mixed, 5), 2);
+        assert_eq!(offset(Some(0), &mixed, 5), 0);
     }
 
     #[test]
@@ -863,12 +914,32 @@ mod tests {
                 protocol: 6,
             })
         };
-        let text = |label, height| label_text(label, height, COMPACT_FLOW_WIDTH).to_string();
-        assert_eq!(text(flow("10.0.0.1:1001", "192.0.2.1:443"), 1), short);
+        let text = |label| label_text(label, COMPACT_FLOW_WIDTH).to_string();
+        assert_eq!(text(flow("10.0.0.1:1001", "192.0.2.1:443")), short);
 
         let longest = flow("255.255.255.255:65535", "255.255.255.255:65535");
-        let compact = text(longest, 1);
+        let compact = text(longest);
         assert_eq!(compact, "TCP 255.255.255.255:65535→255.255.255.255:65535");
         assert_eq!(compact.chars().count(), usize::from(COMPACT_FLOW_WIDTH));
+    }
+
+    #[test]
+    fn shortens_only_long_ipv6_addresses_and_keeps_the_port() {
+        let flow = |source: &str| {
+            Label::Flow(FlowKey {
+                source: source.parse().unwrap(),
+                destination: "[2001:db8::1]:443".parse().unwrap(),
+                protocol: 6,
+            })
+        };
+        let text = |label| label_text(label, COMPACT_FLOW_WIDTH).to_string();
+        assert_eq!(
+            text(flow("[2001:db8::2]:40000")),
+            "TCP [2001:db8::2]:40000\n  → [2001:db8::1]:443"
+        );
+        let long = text(flow("[2804:14c:65a1:4f2a:8d3c:1f2e:9b7a:c4d1]:52344"));
+        let first = long.lines().next().unwrap();
+        assert_eq!(first, "TCP [2804:14c:65a1:4f2…3c:1f2e:9b7a:c4d1]:52344");
+        assert_eq!(first.chars().count(), usize::from(COMPACT_FLOW_WIDTH));
     }
 }

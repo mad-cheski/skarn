@@ -11,7 +11,7 @@ Think of it as `htop` for network traffic.
 - **Interface overview** — IP address, MTU, interface state, and XDP attachment information.
 - **Live traffic metrics** — packets per second (PPS), bandwidth (Mbps), and cumulative packet and byte counters.
 - **Protocol distribution** — observe how incoming traffic is distributed across protocols in real time.
-- **Flow tracking** — identify IPv4 TCP and UDP flows using their source and destination addresses, ports, and transport protocol.
+- **Flow tracking** — identify IPv4 and IPv6 TCP and UDP flows using their source and destination addresses, ports, and transport protocol.
 - **Traffic aggregation** — group flows by source, destination, or individual flow to investigate where traffic comes from and where it goes.
 - **Flow inspection** — open a flow to see its totals, age, rates, and 60-second graphs. Inactive flows are hidden by default.
 - **Packet header capture** — follow the packets of one flow live, with TCP flags, sequence numbers, TTL, and sizes.
@@ -81,7 +81,7 @@ flowchart TD
     NIC[Network interface] --> XDP[XDP ingress program]
     XDP --> Parser[Packet parsing]
     Parser --> Global[Global and protocol counters]
-    Parser --> Flows[IPv4 flow tracking]
+    Parser --> Flows[IPv4 and IPv6 flow tracking]
     Parser --> Capture[Header capture of the selected flow]
     Global --> Collector[Rust metrics collector]
     Flows --> Collector
@@ -99,7 +99,7 @@ flowchart TD
 | Metrics collector | Calculate traffic rates and aggregate flow statistics |
 | Terminal UI       | Present live metrics and interactive views            |
 
-Global and protocol counters use per-CPU storage to reduce contention. Flow records use a bounded `BPF_MAP_TYPE_LRU_HASH` with a capacity of 65,536 entries. Each record contains packet and byte counters along with first-seen and last-seen timestamps.
+Global and protocol counters use per-CPU storage to reduce contention. Flow records use one bounded `BPF_MAP_TYPE_LRU_HASH` for IPv4 and another for IPv6, each with a capacity of 65,536 entries, so traffic of one version does not evict flows of the other. Each record contains packet and byte counters along with first-seen and last-seen timestamps.
 
 The collector calculates rates in userspace from counter differences and elapsed time, keeping periodic aggregation out of the ingress packet-processing path. Global counters are maintained independently of flow records, so LRU eviction does not erase total traffic accounting.
 
@@ -107,7 +107,7 @@ Header capture is off until a flow is selected. While it is active, the XDP prog
 
 ## Local testing
 
-An isolated veth pair is useful for testing Skarn without attaching XDP to a physical network interface. With `veth0` in the `skarn-server` network namespace and `veth1` in `skarn-client`, assigned `192.0.2.1/30` and `192.0.2.2/30` respectively, start the application on the receiving interface.
+An isolated veth pair is useful for testing Skarn without attaching XDP to a physical network interface. With `veth0` in the `skarn-server` network namespace and `veth1` in `skarn-client`, assigned `192.0.2.1/30` and `192.0.2.2/30` respectively, and `2001:db8::1/64` and `2001:db8::2/64` for IPv6, start the application on the receiving interface.
 
 ```bash
 sudo ip netns exec skarn-server ./target/release/skarn overview -i veth0
@@ -134,6 +134,14 @@ sudo ip netns exec skarn-client \
 
 The test should produce approximately 4,883 UDP datagrams per second at the requested payload rate. Skarn's observed bandwidth can be higher than the application payload rate because it also accounts for network headers. The iperf3 control connection may appear as a separate TCP flow.
 
+To test IPv6 flows, use the IPv6 address of the server.
+
+```bash
+sudo ip netns exec skarn-client iperf3 -c 2001:db8::1 -u -b 10M -l 256 -t 10
+```
+
+The `scripts/veth-up.sh` script creates this environment, and `scripts/veth-down.sh` removes it.
+
 For development, run the standard Rust checks from the project root.
 
 ```bash
@@ -151,7 +159,8 @@ cargo test
 - [x] Individual flow inspection and activity filtering
 - [x] Selective packet capture and header inspection
 - [x] PCAP export
-- [ ] IPv6 flow tracking and bidirectional traffic visibility
+- [x] IPv6 flow tracking
+- [ ] Bidirectional traffic visibility
 - [ ] Passive monitoring of existing services
 - [ ] A TCP/UDP diagnostic server and client for connectivity testing, with support for conventional clients
 

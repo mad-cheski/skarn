@@ -5,6 +5,7 @@
 #include <bpf/bpf_helpers.h>
 
 #include "flow.h"
+#include "parser/transport.h"
 
 #define IPV4_MORE_FRAGMENTS 0x2000
 #define IPV4_FRAGMENT_OFFSET_MASK 0x1fff
@@ -46,37 +47,12 @@ static __always_inline bool parse_flow_key_v4(const struct iphdr *iph,
   __u32 payload_len = bpf_ntohs(iph->tot_len) - ip_header_len;
   const void *transport = (const void *)iph + ip_header_len;
 
-  switch (iph->protocol) {
-  case IPPROTO_TCP: {
-    const struct tcphdr *tcp = transport;
-    if (payload_len < sizeof(*tcp) || (const void *)(tcp + 1) > data_end)
-      return false;
-
-    __u32 tcp_header_len = tcp->doff * 4;
-    if (tcp_header_len < sizeof(*tcp) || tcp_header_len > payload_len)
-      return false;
-
-    key->src_port = tcp->source;
-    key->dst_port = tcp->dest;
-    break;
-  }
-  case IPPROTO_UDP: {
-    const struct udphdr *udp = transport;
-    if (payload_len < sizeof(*udp) || (const void *)(udp + 1) > data_end)
-      return false;
-
-    __u16 udp_len = bpf_ntohs(udp->len);
-    if (udp_len < sizeof(*udp) || udp_len > payload_len)
-      return false;
-
-    key->src_port = udp->source;
-    key->dst_port = udp->dest;
-    break;
-  }
-  default:
+  struct flow_ports ports;
+  if (!parse_ports(iph->protocol, transport, payload_len, data_end, &ports))
     return false;
-  }
 
+  key->src_port = ports.source;
+  key->dst_port = ports.destination;
   key->src_ip = iph->saddr;
   key->dst_ip = iph->daddr;
   key->protocol = iph->protocol;

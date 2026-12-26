@@ -10,6 +10,8 @@ CLIENT_IF="veth1"
 
 SERVER_IP="192.0.2.1/30"
 CLIENT_IP="192.0.2.2/30"
+SERVER_IP6="2001:db8::1/64"
+CLIENT_IP6="2001:db8::2/64"
 
 if [[ $EUID -ne 0 ]]; then
     echo "This script must be run as root."
@@ -41,6 +43,8 @@ echo "[+] Assigning IP addresses..."
 
 ip -n "$SERVER_NS" addr add "$SERVER_IP" dev "$SERVER_IF"
 ip -n "$CLIENT_NS" addr add "$CLIENT_IP" dev "$CLIENT_IF"
+ip -n "$SERVER_NS" addr add "$SERVER_IP6" dev "$SERVER_IF" nodad
+ip -n "$CLIENT_NS" addr add "$CLIENT_IP6" dev "$CLIENT_IF" nodad
 
 echo "[+] Bringing interfaces up..."
 

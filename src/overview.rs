@@ -235,7 +235,7 @@ impl Display {
         } else {
             match pcap::save(directory, log.flow(), log.packets(), clock_offset) {
                 Ok(name) => (
-                    format!("Saved {name} ({} packets)", log.packet_count()),
+                    format!("Saved {} packets to {name}", log.packet_count()),
                     true,
                 ),
                 Err(error) => (format!("Failed to save the packets: {error}"), false),
@@ -1173,8 +1173,8 @@ mod tests {
                 .map(|&(port, first_seen, packets)| {
                     (
                         crate::firewall::FlowKey {
-                            source: std::net::SocketAddrV4::new([10, 0, 0, 1].into(), port),
-                            destination: std::net::SocketAddrV4::new([192, 0, 2, 1].into(), 443),
+                            source: ([10, 0, 0, 1], port).into(),
+                            destination: ([192, 0, 2, 1], 443).into(),
                             protocol: 6,
                         },
                         crate::bpf::types::skarn_flow_stats {
@@ -1600,7 +1600,7 @@ mod tests {
         assert_eq!(file.len(), 24 + 2 * (16 + 54));
         assert_eq!(file[24..32], [2, 0, 0, 0, 0x40, 0x42, 0x0f, 0]);
         for _ in 0..2 {
-            assert!(feed.text()?.contains(&format!("Saved {name} (2 packets)")));
+            assert!(feed.text()?.contains(&format!("Saved 2 packets to {name}")));
             feed.display.toggle_pause(Duration::from_secs(3));
         }
         Ok(())

@@ -16,10 +16,10 @@ flow_record_last_seen(struct skarn_flow_stats *stats, __u64 now) {
   }
 }
 
-static __always_inline void flow_record_packet(const struct flow_key_v4 *key,
+static __always_inline void flow_record_packet(void *flows, const void *key,
                                                __u64 packet_bytes) {
   __u64 now = bpf_ktime_get_ns();
-  struct skarn_flow_stats *stats = bpf_map_lookup_elem(&flow_stats_v4, key);
+  struct skarn_flow_stats *stats = bpf_map_lookup_elem(flows, key);
 
   if (!stats) {
     struct skarn_flow_stats initial = {
@@ -28,11 +28,11 @@ static __always_inline void flow_record_packet(const struct flow_key_v4 *key,
         .first_seen = now,
         .last_seen = now,
     };
-    if (bpf_map_update_elem(&flow_stats_v4, key, &initial, BPF_NOEXIST) == 0)
+    if (bpf_map_update_elem(flows, key, &initial, BPF_NOEXIST) == 0)
       return;
 
     // Another CPU may have inserted the flow since the first lookup.
-    stats = bpf_map_lookup_elem(&flow_stats_v4, key);
+    stats = bpf_map_lookup_elem(flows, key);
     if (!stats)
       return;
   }

@@ -1,12 +1,20 @@
-use std::{cell::RefCell, mem, net::SocketAddrV4, rc::Rc, time::Duration};
+use std::{
+    cell::RefCell,
+    net::{IpAddr, SocketAddr},
+    rc::Rc,
+    time::Duration,
+};
 
 use anyhow::{Context, Result, ensure};
 use libbpf_rs::{MapCore, MapFlags, MapHandle, RingBuffer, RingBufferBuilder};
 
 use super::{Firewall, FlowKey};
 
-const STATE_BYTES: usize = 32;
-const MISSED_OFFSET: usize = 24;
+// Layout of `struct capture_state`.
+const V6_KEY_OFFSET: usize = 16;
+const VERSION_OFFSET: usize = 56;
+const MISSED_OFFSET: usize = 64;
+const STATE_BYTES: usize = 72;
 const RECORD_HEADER_BYTES: usize = 16;
 const ETHERNET_BYTES: usize = 14;
 /// Must match `CAPTURE_BYTES` in `bpf/include/maps/capture.h`.
@@ -21,19 +29,31 @@ pub(crate) struct Packet {
     /// Frame length, including the Ethernet header.
     pub(crate) length: u32,
     pub(crate) payload: u16,
+    /// Time to live in IPv4 and hop limit in IPv6.
     pub(crate) ttl: u8,
-    pub(crate) identification: u16,
-    pub(crate) dont_fragment: bool,
+    pub(crate) network: Network,
     pub(crate) tcp: Option<TcpHeader>,
     headers: [u8; CAPTURE_BYTES],
     headers_length: usize,
 }
 
 impl Packet {
-    /// The Ethernet, IPv4 and transport headers, without any payload.
+    /// The Ethernet, IP and transport headers, without any payload.
     pub(crate) fn headers(&self) -> &[u8] {
         &self.headers[..self.headers_length]
     }
+}
+
+/// Fields that exist in only one version of IP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Network {
+    V4 {
+        identification: u16,
+        dont_fragment: bool,
+    },
+    V6 {
+        flow_label: u32,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,20 +68,32 @@ pub(crate) struct TcpHeader {
 pub(crate) struct Capture {
     state: MapHandle,
     ring: RingBuffer<'static>,
-    received: Rc<RefCell<Vec<(FlowKey, Packet)>>>,
+    received: Rc<RefCell<Received>>,
     flow: Option<FlowKey>,
+    unreadable: u64,
+}
+
+#[derive(Default)]
+struct Received {
+    packets: Vec<(FlowKey, Packet)>,
+    /// Records whose headers did not fit, such as IPv6 with long extensions.
+    unreadable: u64,
 }
 
 impl Firewall<'_> {
     pub(crate) fn capture(&self) -> Result<Capture> {
         let state = MapHandle::try_from(&self.skel.maps.capture_state)
             .context("Failed to duplicate the capture state map")?;
-        let received = Rc::new(RefCell::new(Vec::new()));
+        let received = Rc::new(RefCell::new(Received::default()));
         let sink = Rc::clone(&received);
         let mut builder = RingBufferBuilder::new();
         builder
             .add(&self.skel.maps.capture_ring, move |record| {
-                sink.borrow_mut().extend(parse_record(record));
+                let mut received = sink.borrow_mut();
+                match parse_record(record) {
+                    Some(packet) => received.packets.push(packet),
+                    None => received.unreadable += 1,
+                }
                 0
             })
             .context("Failed to read the capture ring buffer")?;
@@ -72,6 +104,7 @@ impl Firewall<'_> {
                 .context("Failed to open the capture ring buffer")?,
             received,
             flow: None,
+            unreadable: 0,
         })
     }
 }
@@ -86,7 +119,8 @@ impl Capture {
         self.write_state([0; STATE_BYTES])?;
         self.flow = None;
         self.consume()?;
-        self.received.borrow_mut().clear();
+        self.received.take();
+        self.unreadable = 0;
         if let Some(flow) = flow {
             self.write_state(encode_state(flow))?;
             self.flow = Some(flow);
@@ -97,7 +131,10 @@ impl Capture {
     /// Returns the new packets, oldest first, and how many were missed since the selection.
     pub(crate) fn read(&mut self) -> Result<(Vec<Packet>, u64)> {
         self.consume()?;
-        let packets = mem::take(&mut *self.received.borrow_mut())
+        let received = self.received.take();
+        self.unreadable += received.unreadable;
+        let packets = received
+            .packets
             .into_iter()
             .filter(|(flow, _)| Some(*flow) == self.flow)
             .map(|(_, packet)| packet)
@@ -111,7 +148,7 @@ impl Capture {
             .get(MISSED_OFFSET..)
             .and_then(|bytes| bytes.first_chunk())
             .context("Invalid capture state size")?;
-        Ok((packets, u64::from_ne_bytes(*missed)))
+        Ok((packets, u64::from_ne_bytes(*missed) + self.unreadable))
     }
 
     fn consume(&self) -> Result<()> {
@@ -134,12 +171,25 @@ impl Capture {
 /// Encodes `struct capture_state` with an active capture and no missed packets.
 fn encode_state(flow: FlowKey) -> [u8; STATE_BYTES] {
     let mut state = [0; STATE_BYTES];
-    state[0..4].copy_from_slice(&flow.source.ip().octets());
-    state[4..8].copy_from_slice(&flow.destination.ip().octets());
-    state[8..10].copy_from_slice(&flow.source.port().to_be_bytes());
-    state[10..12].copy_from_slice(&flow.destination.port().to_be_bytes());
-    state[12] = flow.protocol;
-    state[16..24].copy_from_slice(&1u64.to_ne_bytes());
+    let (key, version): (Vec<u8>, u64) = match (flow.source.ip(), flow.destination.ip()) {
+        (IpAddr::V4(source), IpAddr::V4(destination)) => {
+            ([source.octets(), destination.octets()].concat(), 4)
+        }
+        (source, destination) => {
+            let octets = |ip| match ip {
+                IpAddr::V4(ip) => ip.to_ipv6_mapped().octets(),
+                IpAddr::V6(ip) => ip.octets(),
+            };
+            ([octets(source), octets(destination)].concat(), 6)
+        }
+    };
+    let start = if version == 4 { 0 } else { V6_KEY_OFFSET };
+    let (addresses, rest) = state[start..].split_at_mut(key.len());
+    addresses.copy_from_slice(&key);
+    rest[0..2].copy_from_slice(&flow.source.port().to_be_bytes());
+    rest[2..4].copy_from_slice(&flow.destination.port().to_be_bytes());
+    rest[4] = flow.protocol;
+    state[VERSION_OFFSET..MISSED_OFFSET].copy_from_slice(&version.to_ne_bytes());
     state
 }
 
@@ -151,25 +201,22 @@ fn parse_record(record: &[u8]) -> Option<(FlowKey, Packet)> {
     let frame = record.get(RECORD_HEADER_BYTES..)?.get(..captured)?;
 
     let ip = frame.get(ETHERNET_BYTES..)?;
-    let ip_header = ip.first_chunk::<20>()?;
-    let word = |bytes: &[u8], at: usize| u16::from_be_bytes([bytes[at], bytes[at + 1]]);
-    let ip_bytes = usize::from(ip_header[0] & 0x0f) * 4;
-    let address = |at: usize| [0, 1, 2, 3].map(|index| ip_header[at + index]).into();
-    let protocol = ip_header[9];
-
-    let transport = ip.get(ip_bytes..)?;
-    let ports = transport.first_chunk::<4>()?;
-    let (transport_bytes, tcp) = match protocol {
+    let header = match word(frame, 12)? {
+        0x0800 => parse_ipv4(ip)?,
+        0x86dd => parse_ipv6(ip)?,
+        _ => return None,
+    };
+    let transport = ip.get(header.length..)?;
+    let (transport_bytes, tcp) = match header.protocol {
         6 => {
             let tcp = transport.first_chunk::<20>()?;
-            let long = |at: usize| u32::from_be_bytes([0, 1, 2, 3].map(|index| tcp[at + index]));
             (
                 usize::from(tcp[12] >> 4) * 4,
                 Some(TcpHeader {
-                    sequence: long(4),
-                    acknowledgment: long(8),
+                    sequence: long(tcp, 4)?,
+                    acknowledgment: long(tcp, 8)?,
                     flags: tcp[13],
-                    window: word(tcp, 14),
+                    window: word(tcp, 14)?,
                 }),
             )
         }
@@ -177,30 +224,106 @@ fn parse_record(record: &[u8]) -> Option<(FlowKey, Packet)> {
         _ => return None,
     };
 
-    let flow = FlowKey {
-        source: SocketAddrV4::new(address(12), word(ports, 0)),
-        destination: SocketAddrV4::new(address(16), word(ports, 2)),
-        protocol,
-    };
-    let headers_length = ETHERNET_BYTES + ip_bytes + transport_bytes;
+    let headers_length = ETHERNET_BYTES + header.length + transport_bytes;
     let mut headers = [0; CAPTURE_BYTES];
     headers
         .get_mut(..headers_length)?
         .copy_from_slice(frame.get(..headers_length)?);
     Some((
-        flow,
+        FlowKey {
+            source: SocketAddr::new(header.source, word(transport, 0)?),
+            destination: SocketAddr::new(header.destination, word(transport, 2)?),
+            protocol: header.protocol,
+        },
         Packet {
             timestamp: Duration::from_nanos(timestamp),
             length,
-            payload: word(ip_header, 2).saturating_sub((ip_bytes + transport_bytes) as u16),
-            ttl: ip_header[8],
-            identification: word(ip_header, 4),
-            dont_fragment: ip_header[6] & 0x40 != 0,
+            payload: header
+                .total
+                .saturating_sub(header.length + transport_bytes)
+                .try_into()
+                .ok()?,
+            ttl: header.ttl,
+            network: header.network,
             tcp,
             headers,
             headers_length,
         },
     ))
+}
+
+struct IpHeader {
+    source: IpAddr,
+    destination: IpAddr,
+    protocol: u8,
+    ttl: u8,
+    network: Network,
+    /// Bytes before the transport header.
+    length: usize,
+    /// Bytes of the whole IP packet.
+    total: usize,
+}
+
+fn parse_ipv4(ip: &[u8]) -> Option<IpHeader> {
+    let header = ip.first_chunk::<20>()?;
+    Some(IpHeader {
+        source: address::<4>(header, 12)?,
+        destination: address::<4>(header, 16)?,
+        protocol: header[9],
+        ttl: header[8],
+        network: Network::V4 {
+            identification: word(header, 4)?,
+            dont_fragment: header[6] & 0x40 != 0,
+        },
+        length: usize::from(header[0] & 0x0f) * 4,
+        total: word(header, 2)?.into(),
+    })
+}
+
+fn parse_ipv6(ip: &[u8]) -> Option<IpHeader> {
+    let header = ip.first_chunk::<40>()?;
+    let mut protocol = header[6];
+    let mut length = header.len();
+    loop {
+        let extension = ip.get(length..)?;
+        let bytes = match protocol {
+            // Hop-by-hop options, routing and destination options.
+            0 | 43 | 60 => (usize::from(*extension.get(1)?) + 1) * 8,
+            // Fragment header of a packet sent in one piece.
+            44 => 8,
+            // Authentication header.
+            51 => (usize::from(*extension.get(1)?) + 2) * 4,
+            _ => break,
+        };
+        protocol = *extension.first()?;
+        length += bytes;
+    }
+    Some(IpHeader {
+        source: address::<16>(header, 8)?,
+        destination: address::<16>(header, 24)?,
+        protocol,
+        ttl: header[7],
+        network: Network::V6 {
+            flow_label: long(header, 0)? & 0x000f_ffff,
+        },
+        length,
+        total: header.len() + usize::from(word(header, 4)?),
+    })
+}
+
+fn word(bytes: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_be_bytes(*bytes.get(at..)?.first_chunk()?))
+}
+
+fn long(bytes: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_be_bytes(*bytes.get(at..)?.first_chunk()?))
+}
+
+fn address<const N: usize>(bytes: &[u8], at: usize) -> Option<IpAddr>
+where
+    IpAddr: From<[u8; N]>,
+{
+    Some(IpAddr::from(*bytes.get(at..)?.first_chunk::<N>()?))
 }
 
 /// A TCP packet without options, for tests of code that uses captured packets.
@@ -216,8 +339,10 @@ pub(crate) fn sample_packet(timestamp: Duration, payload: u16) -> Packet {
         length: 54 + u32::from(payload),
         payload,
         ttl: 63,
-        identification: 7,
-        dont_fragment: true,
+        network: Network::V4 {
+            identification: 7,
+            dont_fragment: true,
+        },
         tcp: Some(TcpHeader {
             sequence: 4_000_000_000,
             acknowledgment: 3_000_000_000,
@@ -239,10 +364,50 @@ mod tests {
 
     fn flow(source_port: u16, protocol: u8) -> FlowKey {
         FlowKey {
-            source: SocketAddrV4::new([192, 0, 2, 2].into(), source_port),
-            destination: SocketAddrV4::new([192, 0, 2, 1].into(), 443),
+            source: SocketAddr::from(([192, 0, 2, 2], source_port)),
+            destination: SocketAddr::from(([192, 0, 2, 1], 443)),
             protocol,
         }
+    }
+
+    fn flow_v6(source_port: u16, protocol: u8) -> FlowKey {
+        FlowKey {
+            source: format!("[2001:db8::2]:{source_port}").parse().unwrap(),
+            destination: "[2001:db8::1]:443".parse().unwrap(),
+            protocol,
+        }
+    }
+
+    /// Builds an IPv6 frame from the transport part of the IPv4 one, after a
+    /// destination options header of `extension` bytes.
+    fn frame_v6(flow: FlowKey, extension: usize, payload: usize) -> Vec<u8> {
+        let (IpAddr::V6(source), IpAddr::V6(destination)) =
+            (flow.source.ip(), flow.destination.ip())
+        else {
+            panic!("not an IPv6 flow");
+        };
+        let v4 = FlowKey {
+            source: SocketAddr::from(([0; 4], flow.source.port())),
+            destination: SocketAddr::from(([0; 4], flow.destination.port())),
+            ..flow
+        };
+        let segment = &frame(v4, payload)[14 + 24..];
+        let mut frame = vec![0; 14 + 40 + extension];
+        frame[12..14].copy_from_slice(&0x86ddu16.to_be_bytes());
+        let ip = &mut frame[14..];
+        ip[0..4].copy_from_slice(&0x600a_bcdeu32.to_be_bytes());
+        ip[4..6].copy_from_slice(&((extension + segment.len()) as u16).to_be_bytes());
+        ip[6] = flow.protocol;
+        ip[7] = 63;
+        ip[8..24].copy_from_slice(&source.octets());
+        ip[24..40].copy_from_slice(&destination.octets());
+        if extension > 0 {
+            ip[6] = 60;
+            ip[40] = flow.protocol;
+            ip[41] = (extension / 8 - 1) as u8;
+        }
+        frame.extend(segment);
+        frame
     }
 
     /// A TCP or UDP frame with IPv4 options, TCP options and `payload` bytes of data.
@@ -257,8 +422,12 @@ mod tests {
         ip[6] = 0x40;
         ip[8] = 63;
         ip[9] = flow.protocol;
-        ip[12..16].copy_from_slice(&flow.source.ip().octets());
-        ip[16..20].copy_from_slice(&flow.destination.ip().octets());
+        if let (IpAddr::V4(source), IpAddr::V4(destination)) =
+            (flow.source.ip(), flow.destination.ip())
+        {
+            ip[12..16].copy_from_slice(&source.octets());
+            ip[16..20].copy_from_slice(&destination.octets());
+        }
         let segment = &mut ip[24..];
         segment[0..2].copy_from_slice(&flow.source.port().to_be_bytes());
         segment[2..4].copy_from_slice(&flow.destination.port().to_be_bytes());
@@ -295,8 +464,10 @@ mod tests {
             length,
             payload,
             ttl: 63,
-            identification: 0xabcd,
-            dont_fragment: true,
+            network: Network::V4 {
+                identification: 0xabcd,
+                dont_fragment: true,
+            },
             tcp: (flow.protocol == 6).then_some(TcpHeader {
                 sequence: 0x0102_0304,
                 acknowledgment: 0x0506_0708,
@@ -320,6 +491,28 @@ mod tests {
     }
 
     #[test]
+    fn parses_ipv6_after_extension_headers() {
+        let tcp = flow_v6(1001, 6);
+        for extension in [0, 16] {
+            let frame = frame_v6(tcp, extension, 1000);
+            let headers = 14 + 40 + extension + 32;
+            let (flow, packet) = parse_record(&record(&frame, 134)).unwrap();
+            assert_eq!(flow, tcp);
+            assert_eq!(packet.headers(), &frame[..headers]);
+            assert_eq!((packet.payload, packet.ttl), (1000, 63));
+            assert_eq!(
+                packet.network,
+                Network::V6 {
+                    flow_label: 0xabcde
+                }
+            );
+            assert_eq!(packet.tcp.unwrap().sequence, 0x0102_0304);
+        }
+        // The TCP header starts beyond the captured bytes.
+        assert!(parse_record(&record(&frame_v6(tcp, 104, 0), 134)).is_none());
+    }
+
+    #[test]
     fn rejects_incomplete_records() {
         let frame = frame(flow(1001, 6), 0);
         assert!(parse_record(&[]).is_none());
@@ -338,8 +531,7 @@ mod tests {
         let mut object = MaybeUninit::uninit();
         let firewall = Firewall::load(&mut object)?;
         let mut capture = firewall.capture()?;
-        let send = |flow, payload, repeat| {
-            let frame = frame(flow, payload);
+        let send_frame = |frame: Vec<u8>, repeat| {
             let input = ProgramInput {
                 data_in: Some(&frame),
                 repeat,
@@ -347,6 +539,7 @@ mod tests {
             };
             firewall.skel.progs.xdp_ingress.test_run(input).map(|_| ())
         };
+        let send = |flow, payload, repeat| send_frame(frame(flow, payload), repeat);
         let selected = flow(1001, 6);
 
         send(selected, 1000, 1)?;
@@ -389,6 +582,60 @@ mod tests {
         capture.select(None)?;
         send(udp, 5, 1)?;
         assert_eq!(capture.read()?, (vec![], 0));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires root to load the BPF program"]
+    fn kernel_tracks_and_captures_ipv6_flows() -> Result<()> {
+        let mut object = MaybeUninit::uninit();
+        let firewall = Firewall::load(&mut object)?;
+        let mut capture = firewall.capture()?;
+        let mut reader = firewall.flow_reader()?;
+        let send = |frame: &[u8]| {
+            let input = ProgramInput {
+                data_in: Some(frame),
+                ..ProgramInput::default()
+            };
+            firewall.skel.progs.xdp_ingress.test_run(input).map(|_| ())
+        };
+
+        let (v4, tcp, udp) = (flow(1001, 6), flow_v6(1001, 6), flow_v6(1001, 17));
+        capture.select(Some(tcp))?;
+        send(&frame(v4, 0))?;
+        send(&frame_v6(udp, 0, 5))?;
+        send(&frame_v6(flow_v6(1002, 6), 0, 0))?;
+        send(&frame_v6(tcp, 0, 1000))?;
+        send(&frame_v6(tcp, 16, 0))?;
+        // These headers are too long to capture, but the flow still counts them.
+        send(&frame_v6(tcp, 104, 0))?;
+
+        let (packets, missed) = capture.read()?;
+        assert_eq!(missed, 1);
+        let sizes: Vec<_> = packets.iter().map(|p| (p.length, p.payload)).collect();
+        assert_eq!(sizes, [(1086, 1000), (102, 0)]);
+        capture.select(Some(v4))?;
+        send(&frame_v6(tcp, 0, 0))?;
+        send(&frame(v4, 0))?;
+        assert_eq!(capture.read()?.0.len(), 1);
+
+        // Fragments and truncated headers do not become flows.
+        let mut fragment = frame_v6(tcp, 8, 100);
+        fragment[14 + 6] = 44;
+        fragment[14 + 41..14 + 44].copy_from_slice(&[0, 0, 1]);
+        send(&fragment)?;
+        fragment[14 + 43] = 8;
+        send(&fragment)?;
+        send(&frame_v6(tcp, 0, 0)[..14 + 40 + 10])?;
+
+        let flows = reader.read()?;
+        assert_eq!(flows.len(), 4);
+        assert_eq!(
+            (flows[&tcp].packets, flows[&tcp].bytes),
+            (4, 1086 + 102 + 190 + 86)
+        );
+        assert_eq!((flows[&udp].packets, flows[&udp].bytes), (1, 67));
+        assert_eq!(flows[&v4].packets, 2);
         Ok(())
     }
 }

@@ -21,3 +21,10 @@ struct {
   __type(key, struct flow_key_v4);
   __type(value, struct skarn_flow_stats);
 } flow_stats_v4 SEC(".maps");
+
+struct {
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
+  __uint(max_entries, 65536);
+  __type(key, struct flow_key_v6);
+  __type(value, struct skarn_flow_stats);
+} flow_stats_v6 SEC(".maps");
