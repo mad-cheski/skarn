@@ -18,7 +18,10 @@ flow_record_last_seen(struct skarn_flow_stats *stats, __u64 now) {
 
 static __always_inline void flow_record_packet(void *flows, const void *key,
                                                const struct frame *frame) {
-  __u64 now = bpf_ktime_get_ns();
+  // Activity is measured in seconds, so a clock that advances every few
+  // milliseconds is enough. It is much cheaper to read, and most packets of a
+  // busy flow then leave last_seen unchanged.
+  __u64 now = bpf_ktime_get_coarse_ns();
   struct skarn_flow_stats *stats = bpf_map_lookup_elem(flows, key);
 
   if (!stats) {
