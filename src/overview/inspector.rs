@@ -1,20 +1,25 @@
 use std::time::Duration;
 
+use anyhow::Result;
 use ratatui::{
     style::{Style, Stylize},
-    text::Line,
+    text::{Line, Span},
 };
 
 use super::{
     UNAVAILABLE,
+    capture::wrap,
     charts::{self, TrafficHistory, TrafficSample},
     flows::{FlowDetail, FlowSample},
     theme, traffic,
 };
 use crate::{
-    metrics::{TrafficRate, calculate_rate},
+    metrics::{TrafficRate, calculate_rate, percentage},
     monitor::{Directional, FlowKey, protocol_name},
+    sockets::{TcpInfo, TcpMetrics},
 };
+
+const TCP: u8 = 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Status {
@@ -22,6 +27,18 @@ enum Status {
     /// The LRU map dropped the entry to make room for another flow.
     Evicted,
     Unavailable,
+}
+
+/// The TCP connection of the flow, from the socket of this machine.
+#[derive(Clone)]
+enum Connection {
+    Unknown,
+    /// Traffic of another machine or container.
+    NotLocal,
+    Open(TcpInfo),
+    /// Has the last data from before the socket closed.
+    Closed(TcpInfo),
+    Unavailable(String),
 }
 
 /// Follows one flow and keeps its last known data after it leaves the map.
@@ -33,6 +50,7 @@ pub(super) struct Inspector {
     /// The peak and history start when the flow is opened.
     peak: Directional<TrafficRate>,
     history: Directional<TrafficHistory>,
+    connection: Connection,
 }
 
 impl Inspector {
@@ -48,7 +66,38 @@ impl Inspector {
             now: flow.sampled_at,
             peak: flow.rate,
             history: Directional::default(),
+            connection: Connection::Unknown,
         })
+    }
+
+    pub(super) fn is_tcp(&self) -> bool {
+        self.flow.key.protocol == TCP
+    }
+
+    /// Whether the connection has not been read since the flow was opened.
+    pub(super) fn needs_connection(&self) -> bool {
+        matches!(self.connection, Connection::Unknown)
+    }
+
+    pub(super) fn set_connection(&mut self, info: &Result<Option<TcpInfo>>) {
+        self.connection = match (info, &self.connection) {
+            (Ok(Some(info)), previous) => {
+                // The kernel drops the metrics before the end of the connection.
+                let last = match previous {
+                    Connection::Open(last) => last.metrics.clone(),
+                    _ => None,
+                };
+                Connection::Open(TcpInfo {
+                    state: info.state,
+                    metrics: info.metrics.clone().or(last),
+                })
+            }
+            (Ok(None), Connection::Open(last) | Connection::Closed(last)) => {
+                Connection::Closed(last.clone())
+            }
+            (Ok(None), _) => Connection::NotLocal,
+            (Err(error), _) => Connection::Unavailable(format!("{error:#}")),
+        };
     }
 
     /// Clears the peak and graphs. The flow totals come from the kernel and are kept.
@@ -83,6 +132,7 @@ impl Inspector {
             // The map evicted the flow and then tracked it again from zero.
             self.peak = Directional::default();
             self.history = Directional::default();
+            self.connection = Connection::Unknown;
         }
         self.peak = Directional::from_fn(|direction| {
             let (peak, rate) = (self.peak[direction], flow.rate[direction]);
@@ -151,24 +201,23 @@ impl Inspector {
         } else {
             UNAVAILABLE.to_owned()
         };
-        let mut row = Line::default();
-        for (label, value) in [
-            ("First seen", age(counters.first_seen)),
-            ("Last seen", age(counters.last_seen)),
-            ("Share", share),
-        ] {
-            let gap = if row.width() == 0 { "" } else { "    " };
-            let field = Line::from(vec![format!("{gap}{label} ").dim(), value.into()]);
-            if row.width() + field.width() > width {
-                lines.push(std::mem::replace(
-                    &mut row,
-                    Line::from(field.to_string().trim_start().to_owned()),
-                ));
-            } else {
-                row.extend(field);
-            }
+        let process = self
+            .flow
+            .process
+            .map_or_else(|| UNAVAILABLE.to_owned(), |process| process.to_string());
+        lines.extend(field_lines(
+            [
+                ("Process", process.into()),
+                ("First seen", age(counters.first_seen).into()),
+                ("Last seen", age(counters.last_seen).into()),
+                ("Share", share.into()),
+            ],
+            width,
+        ));
+        if self.is_tcp() {
+            lines.extend(self.connection_lines(width));
         }
-        lines.extend([row, Line::default()]);
+        lines.push(Line::default());
 
         let totals = Directional {
             ingress: counters.ingress,
@@ -190,6 +239,39 @@ impl Inspector {
         lines
     }
 
+    fn connection_lines(&self, width: usize) -> Vec<Line<'static>> {
+        let title = theme::section("CONNECTION  ");
+        let (info, state) = match &self.connection {
+            Connection::Unknown => return vec![Line::from(vec![title, UNAVAILABLE.into()])],
+            Connection::NotLocal => {
+                return vec![Line::from(vec![title, "No socket on this machine".dim()])];
+            }
+            Connection::Unavailable(error) => {
+                let error = format!("CONNECTION  {error}");
+                return wrap(&error, width)
+                    .into_iter()
+                    .map(|line| Line::from(line.fg(theme::WARNING)))
+                    .collect();
+            }
+            Connection::Open(info) => (info, info.state),
+            Connection::Closed(info) => (info, "CLOSED"),
+        };
+        let color = match state {
+            "ESTABLISHED" => theme::GOOD,
+            _ => theme::WARNING,
+        };
+        let mut heading = Line::from(vec![title, state.fg(color).bold()]);
+        let Some(metrics) = &info.metrics else {
+            return vec![heading];
+        };
+        if !metrics.algorithm.is_empty() {
+            heading.extend(["  ".into(), metrics.algorithm.clone().dim()]);
+        }
+        let mut lines = vec![heading];
+        lines.extend(field_lines(metric_fields(metrics), width));
+        lines
+    }
+
     /// Average since the flow was first seen.
     fn average(&self) -> Directional<TrafficRate> {
         let counters = self.flow.counters;
@@ -203,6 +285,76 @@ impl Inspector {
             ingress: calculate_rate(counters.ingress, lifetime),
             egress: calculate_rate(counters.egress, lifetime),
         }
+    }
+}
+
+fn metric_fields(metrics: &TcpMetrics) -> [(&'static str, Span<'static>); 4] {
+    /// Loss above this percentage usually slows a connection down.
+    const HIGH_LOSS: f64 = 1.0;
+
+    let rtt = metrics.rtt.map_or_else(
+        || UNAVAILABLE.to_owned(),
+        |rtt| {
+            format!(
+                "{} ± {}",
+                format_latency(rtt),
+                format_latency(metrics.rtt_variation)
+            )
+        },
+    );
+    let minimum = metrics
+        .minimum_rtt
+        .map_or_else(|| UNAVAILABLE.to_owned(), format_latency);
+    let loss = percentage(
+        metrics.retransmitted.into(),
+        metrics.data_segments_sent.into(),
+    );
+    let retransmitted = Span::from(format!("{} ({loss:.1}%)", metrics.retransmitted));
+    [
+        ("RTT", rtt.into()),
+        ("Min RTT", minimum.into()),
+        (
+            "Retransmitted",
+            if loss > HIGH_LOSS {
+                retransmitted.fg(theme::WARNING).bold()
+            } else {
+                retransmitted
+            },
+        ),
+        (
+            "Window",
+            format!("{} × {} B", metrics.congestion_window, metrics.segment_size).into(),
+        ),
+    ]
+}
+
+/// Puts as many fields in each line as fit.
+fn field_lines<const N: usize>(
+    fields: [(&'static str, Span<'static>); N],
+    width: usize,
+) -> Vec<Line<'static>> {
+    const GAP: &str = "    ";
+
+    let mut lines: Vec<Line> = Vec::new();
+    for (label, value) in fields {
+        let field = Line::from(vec![format!("{label} ").dim(), value]);
+        match lines.last_mut() {
+            Some(line) if line.width() + GAP.len() + field.width() <= width => {
+                line.push_span(GAP);
+                line.extend(field);
+            }
+            _ => lines.push(field),
+        }
+    }
+    lines
+}
+
+fn format_latency(latency: Duration) -> String {
+    let microseconds = latency.as_micros();
+    match microseconds {
+        0..1000 => format!("{microseconds} µs"),
+        1000..1_000_000 => format!("{:.1} ms", latency.as_secs_f64() * 1e3),
+        _ => format!("{:.2} s", latency.as_secs_f64()),
     }
 }
 

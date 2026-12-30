@@ -4,6 +4,7 @@ use std::{
     cell::RefCell,
     cmp::Reverse,
     collections::HashMap,
+    fmt,
     net::IpAddr,
     rc::Rc,
     time::{Duration, Instant},
@@ -19,6 +20,7 @@ use crate::{
     bpf::types::skarn_flow_stats,
     metrics::{TrafficRate, calculate_rate, counter_delta, percentage},
     monitor::{Direction, Directional, FlowCounters, FlowKey, TrafficStats, protocol_name},
+    sockets::{Process, SocketOwners},
 };
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -26,6 +28,7 @@ enum Group {
     #[default]
     Remote,
     Local,
+    Process,
     Flow,
 }
 
@@ -33,7 +36,8 @@ impl Group {
     fn next(self) -> Self {
         match self {
             Self::Remote => Self::Local,
-            Self::Local => Self::Flow,
+            Self::Local => Self::Process,
+            Self::Process => Self::Flow,
             Self::Flow => Self::Remote,
         }
     }
@@ -84,8 +88,8 @@ impl Sort {
 #[derive(Clone, Default, PartialEq, Eq)]
 struct Query {
     group: Group,
-    /// Limits the list to the flows of an address opened from the current group.
-    address: Option<IpAddr>,
+    /// Limits the list to the flows of a row opened from the current group.
+    opened: Option<Label>,
     show_inactive: bool,
     sort: Sort,
     /// Words that a flow must contain, such as `tcp :443`.
@@ -94,23 +98,25 @@ struct Query {
 
 impl Query {
     fn visible_group(&self) -> Group {
-        match self.address {
+        match self.opened {
             Some(_) => Group::Flow,
             None => self.group,
         }
     }
 
-    /// The end of a flow that the current group is about.
-    fn end(&self, key: FlowKey) -> IpAddr {
+    /// The row of the current group that includes the flow.
+    fn label(&self, entry: &FlowEntry) -> Label {
         match self.group {
-            Group::Local => key.local.ip(),
-            _ => key.remote.ip(),
+            Group::Remote => Label::Address(entry.key.remote.ip()),
+            Group::Local => Label::Address(entry.key.local.ip()),
+            Group::Process => Label::Process(entry.process),
+            Group::Flow => Label::Flow(entry.key),
         }
     }
 
     fn matches(&self, entry: &FlowEntry, words: &[String]) -> bool {
         if !self.show_inactive && entry.activity == Activity::Inactive
-            || self.address.is_some_and(|ip| self.end(entry.key) != ip)
+            || self.opened.is_some_and(|label| self.label(entry) != label)
         {
             return false;
         }
@@ -122,7 +128,10 @@ impl Query {
             remote,
             protocol,
         } = entry.key;
-        let text = format!("{} {local} {remote}", protocol_name(protocol)).to_lowercase();
+        let protocol = protocol_name(protocol);
+        let process = entry.process.map(|process| process.to_string());
+        let process = process.unwrap_or_default();
+        let text = format!("{protocol} {local} {remote} {process}").to_lowercase();
         words.iter().all(|word| text.contains(word))
     }
 }
@@ -202,6 +211,10 @@ pub(super) struct FlowCollector {
     total_bytes: u64,
     sampled_at: Instant,
     activity: ActivityLimits,
+    owners: SocketOwners,
+    /// The process of each flow, which stays known after the socket closes. The number tells
+    /// a new flow with the same ends apart.
+    processes: HashMap<FlowKey, (u64, Process)>,
 }
 
 impl FlowCollector {
@@ -211,7 +224,33 @@ impl FlowCollector {
             total_bytes: 0,
             sampled_at: started,
             activity,
+            owners: SocketOwners::default(),
+            processes: HashMap::new(),
         }
+    }
+
+    pub(super) fn set_owners(&mut self, owners: SocketOwners) {
+        self.owners = owners;
+    }
+
+    fn find_processes(&self, counters: &FlowCounters) -> HashMap<FlowKey, (u64, Process)> {
+        let known = |key: FlowKey, first_seen| {
+            let (flow, process) = *self.processes.get(&key)?;
+            (flow == first_seen).then_some(process)
+        };
+        counters
+            .iter()
+            .filter_map(|(&key, stats)| {
+                // The owner of a listener is the last option, because a connection can
+                // belong to another process.
+                let process = self
+                    .owners
+                    .connected(key)
+                    .or_else(|| known(key, stats.first_seen))
+                    .or_else(|| self.owners.bound(key))?;
+                Some((key, (stats.first_seen, process)))
+            })
+            .collect()
     }
 
     pub(super) fn reset(
@@ -235,6 +274,7 @@ impl FlowCollector {
         let counters = counters?;
         let elapsed = now.duration_since(self.sampled_at);
         let mut tracked_bytes = 0u64;
+        self.processes = self.find_processes(&counters);
         let entries = counters
             .iter()
             .map(|(&key, current)| {
@@ -259,6 +299,7 @@ impl FlowCollector {
                     counters: *current,
                     traffic,
                     activity: self.activity.classify(monotonic_now, current.last_seen),
+                    process: self.processes.get(&key).map(|&(_, process)| process),
                 }
             })
             .collect();
@@ -294,6 +335,8 @@ struct FlowEntry {
     counters: skarn_flow_stats,
     traffic: Directional<TrafficStats>,
     activity: Activity,
+    /// Nothing if no socket of this machine has the flow.
+    process: Option<Process>,
 }
 
 #[derive(Clone, Copy)]
@@ -304,14 +347,31 @@ pub(super) struct FlowDetail {
     pub(super) rate: Directional<TrafficRate>,
     pub(super) share: f64,
     pub(super) activity: Activity,
+    pub(super) process: Option<Process>,
     /// Monotonic time of the sample, comparable with the counter timestamps.
     pub(super) sampled_at: Duration,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Label {
     Address(IpAddr),
+    Process(Option<Process>),
     Flow(FlowKey),
+}
+
+impl fmt::Display for Label {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Address(ip) => ip.fmt(f),
+            Self::Process(Some(process)) => process.fmt(f),
+            Self::Process(None) => f.write_str("No local process"),
+            Self::Flow(FlowKey {
+                local,
+                remote,
+                protocol,
+            }) => write!(f, "{} {local} ↔ {remote}", protocol_name(*protocol)),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -320,6 +380,8 @@ struct FlowRow {
     count: usize,
     traffic: Directional<TrafficStats>,
     activity: Activity,
+    /// Only for the row of a flow.
+    process: Option<Process>,
 }
 
 impl FlowSample {
@@ -338,6 +400,7 @@ impl FlowSample {
             }),
             share: percentage(entry.traffic.total().bytes, self.interval_bytes),
             activity: entry.activity,
+            process: entry.process,
             sampled_at: self.sampled_at,
         })
     }
@@ -370,17 +433,19 @@ impl FlowSample {
                     count: 1,
                     traffic: entry.traffic,
                     activity: entry.activity,
+                    process: entry.process,
                 })
                 .collect(),
-            Group::Remote | Group::Local => {
-                let mut groups = HashMap::<IpAddr, FlowRow>::new();
+            Group::Remote | Group::Local | Group::Process => {
+                let mut groups = HashMap::<Label, FlowRow>::new();
                 for entry in entries {
-                    let ip = query.end(entry.key);
-                    let row = groups.entry(ip).or_insert(FlowRow {
-                        label: Label::Address(ip),
+                    let label = query.label(entry);
+                    let row = groups.entry(label).or_insert(FlowRow {
+                        label,
                         count: 0,
                         traffic: Directional::default(),
                         activity: entry.activity,
+                        process: None,
                     });
                     row.count += 1;
                     for direction in Direction::BOTH {
@@ -399,7 +464,7 @@ impl FlowSample {
     }
 }
 
-/// The selection follows the flow or address, not its row, because every sample reorders the list.
+/// The selection follows the label, not the position of its row, because every sample reorders the list.
 #[derive(Default)]
 pub(super) struct FlowList {
     query: Query,
@@ -413,7 +478,7 @@ pub(super) struct FlowList {
 impl FlowList {
     pub(super) fn next_group(&mut self) {
         self.query.group = self.query.group.next();
-        self.query.address = None;
+        self.query.opened = None;
         self.selected = None;
     }
 
@@ -421,16 +486,17 @@ impl FlowList {
         self.query.sort = self.query.sort.next();
     }
 
-    pub(super) fn address(&self) -> Option<IpAddr> {
-        self.query.address
+    /// The name of the row whose flows are in the list.
+    pub(super) fn opened(&self) -> Option<String> {
+        self.query.opened.map(|label| label.to_string())
     }
 
-    /// Returns from the flows of an address to the grouped list.
-    pub(super) fn close_address(&mut self) -> bool {
-        let Some(ip) = self.query.address.take() else {
+    /// Returns from the flows of a row to the grouped list.
+    pub(super) fn close_row(&mut self) -> bool {
+        let Some(label) = self.query.opened.take() else {
             return false;
         };
-        self.selected = Some(Label::Address(ip));
+        self.selected = Some(label);
         true
     }
 
@@ -487,7 +553,7 @@ impl FlowList {
         self.select(&rows, Some(row));
     }
 
-    /// Returns the flow to inspect, or lists the flows of the selected address.
+    /// Returns the flow to inspect, or lists the flows of the selected row.
     /// Without a selection, selects the first row instead.
     pub(super) fn enter(&mut self, sample: &FlowSample) -> Option<FlowKey> {
         let rows = self.rows(sample);
@@ -497,8 +563,8 @@ impl FlowList {
         };
         match rows[row].label {
             Label::Flow(key) => Some(key),
-            Label::Address(ip) => {
-                self.query.address = Some(ip);
+            label @ (Label::Address(_) | Label::Process(_)) => {
+                self.query.opened = Some(label);
                 self.selected = None;
                 None
             }

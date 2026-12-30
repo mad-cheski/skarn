@@ -14,11 +14,13 @@ use super::{Activity, FlowList, FlowRow, FlowSample, Group, Label, Query, Sort};
 use crate::{
     metrics::{calculate_rate, percentage},
     monitor::{Direction, FlowKey, protocol_name},
-    overview::{option_label, theme, units},
+    overview::{UNAVAILABLE, capture::wrap, option_label, theme, units},
+    sockets::Process,
 };
 
 #[derive(Clone, Copy)]
 enum Metric {
+    Process,
     Count,
     Bandwidth(Direction),
     Packets,
@@ -30,6 +32,7 @@ impl Metric {
     /// The sorted column has a mark.
     fn title(self, sort: Sort) -> String {
         let (title, sorted) = match self {
+            Self::Process => ("PROCESS", false),
             Self::Count => ("FLOWS", false),
             Self::Bandwidth(direction) => (
                 direction.label(),
@@ -47,6 +50,7 @@ impl Metric {
 
     fn width(self) -> u16 {
         match self {
+            Self::Process => 16,
             Self::Count => 5,
             Self::Bandwidth(_) => 9,
             Self::Packets => 8,
@@ -59,7 +63,7 @@ impl Metric {
         match self {
             Self::Bandwidth(_) | Self::ShareBar => theme::BANDWIDTH,
             Self::Packets => theme::PACKETS,
-            Self::Count | Self::Share => Color::Reset,
+            Self::Process | Self::Count | Self::Share => Color::Reset,
         }
     }
 
@@ -67,6 +71,10 @@ impl Metric {
         let total = row.traffic.total();
         let share = percentage(total.bytes, sample.interval_bytes);
         let text = match self {
+            Self::Process => {
+                let name = row.process.as_ref().map_or(UNAVAILABLE, Process::name);
+                return Line::raw(name.to_owned());
+            }
             Self::Count => row.count.to_string(),
             Self::Bandwidth(direction) => {
                 let rate = calculate_rate(row.traffic[direction], sample.elapsed);
@@ -98,12 +106,12 @@ const STATE_WIDTH: u16 = 2;
 /// Returns the width of the label and the columns that fit beside it.
 fn columns(group: Group, sort: Sort, width: u16) -> Option<(u16, Vec<Metric>)> {
     let (minimum, comfortable) = match group {
-        Group::Remote | Group::Local => (15, ADDRESS_WIDTH),
+        Group::Remote | Group::Local | Group::Process => (15, ADDRESS_WIDTH),
         Group::Flow => (25, COMPACT_FLOW_WIDTH),
     };
     // Every row is a single flow in the Flow group, so a count would always be 1.
     let mut metrics = match group {
-        Group::Remote | Group::Local => vec![Metric::Count],
+        Group::Remote | Group::Local | Group::Process => vec![Metric::Count],
         Group::Flow => vec![],
     };
     metrics.extend(Direction::BOTH.map(Metric::Bandwidth));
@@ -124,6 +132,10 @@ fn columns(group: Group, sort: Sort, width: u16) -> Option<(u16, Vec<Metric>)> {
     let by_packets = sort == Sort::Packets && optional(Metric::Packets, minimum);
     let share_minimum = if by_packets { comfortable } else { minimum };
     let share = optional(Metric::Share, share_minimum);
+    // The other groups can have several processes in a row.
+    if matches!(group, Group::Flow) && optional(Metric::Process, comfortable) {
+        metrics.insert(0, Metric::Process);
+    }
     let bar = share && optional(Metric::ShareBar, comfortable);
     if by_packets || optional(Metric::Packets, comfortable) {
         metrics.push(Metric::Packets);
@@ -141,26 +153,30 @@ fn control_lines(list: &FlowList, width: usize) -> Vec<Line<'static>> {
     let dim = Style::new().dim();
     let Query {
         group,
-        address,
+        opened,
         show_inactive,
         sort,
         ref filter,
     } = list.query;
-    let grouping = if let Some(ip) = address {
+    let grouping = if let Some(label) = opened {
         let title = match group {
             Group::Local => "LOCAL",
+            Group::Process => "PROCESS",
             _ => "REMOTE",
         };
         let mut spans = vec![
             theme::section(format!("{title} ")),
-            ip.to_string().bold(),
+            label.to_string().bold(),
             "  ".into(),
         ];
         spans.extend(theme::shortcuts("[Esc] Back  ", dim));
         spans
     } else {
         let mut spans = theme::shortcuts("[G] Group by  ", dim);
-        for (index, label) in ["Remote", "Local", "Flow"].into_iter().enumerate() {
+        for (index, label) in ["Remote", "Local", "Process", "Flow"]
+            .into_iter()
+            .enumerate()
+        {
             spans.push(option_label(label, group as usize == index));
             spans.push("  ".into());
         }
@@ -212,8 +228,17 @@ pub(in crate::overview) fn render(
     area: Rect,
     sample: Option<&FlowSample>,
     list: &mut FlowList,
+    owners_error: Option<&str>,
 ) {
-    let controls = control_lines(list, area.width.into());
+    let mut controls = control_lines(list, area.width.into());
+    if let Some(error) = owners_error {
+        let error = format!("Processes unavailable: {error}");
+        controls.extend(
+            wrap(&error, area.width.into())
+                .into_iter()
+                .map(|line| Line::from(line.fg(theme::WARNING))),
+        );
+    }
     let [selector, body] = Layout::vertical([
         Constraint::Length(controls.len() as u16),
         Constraint::Min(0),
@@ -248,14 +273,17 @@ pub(in crate::overview) fn render(
     let title = match group {
         Group::Remote => "  REMOTE",
         Group::Local => "  LOCAL",
+        Group::Process => "  PROCESS",
         Group::Flow => "  FLOW",
     };
     let header = Row::new(
-        std::iter::once(Line::raw(title)).chain(
-            metrics
-                .iter()
-                .map(|metric| Line::raw(metric.title(list.query.sort)).right_aligned()),
-        ),
+        std::iter::once(Line::raw(title)).chain(metrics.iter().map(|metric| {
+            let title = Line::raw(metric.title(list.query.sort));
+            match metric {
+                Metric::Process => title,
+                _ => title.right_aligned(),
+            }
+        })),
     )
     .fg(theme::ACCENT)
     .bold();
@@ -287,8 +315,8 @@ pub(in crate::overview) fn render(
             "No TCP or UDP flows yet"
         } else if !list.query.filter.is_empty() {
             "No flows match the filter"
-        } else if list.query.address.is_some() {
-            "No visible flows for this address"
+        } else if list.query.opened.is_some() {
+            "No visible flows here"
         } else {
             "All sampled flows are inactive"
         };
@@ -343,7 +371,7 @@ fn label_text(label: Label, width: u16) -> Text<'static> {
     let height = label_height(label, width);
     let width = usize::from(width);
     match label {
-        Label::Address(ip) => shorten(&ip.to_string(), width).into(),
+        Label::Address(_) | Label::Process(_) => shorten(&label.to_string(), width).into(),
         Label::Flow(FlowKey {
             local,
             remote,

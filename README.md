@@ -10,7 +10,7 @@ Skarn shows the traffic of a Linux network interface, live and in the terminal. 
 
  Overview      [Flows]   [Tab]
 
- [G] Group by  Remote  Local  [Flow]  [S] Sort In+Out
+ [G] Group by  Remote  Local  Process  [Flow]  [S] Sort In+Out
  [/] Filter  [A] Show inactive  [Enter] Select
    FLOW                                                     ▼IN      ▼OUT  SHARE
  ● TCP 192.0.2.1:51544 ↔ 198.51.100.7:443              132 Mbps 2.76 Mbps  84.1%
@@ -25,8 +25,8 @@ Skarn shows the traffic of a Linux network interface, live and in the terminal. 
 ## Features
 
 - **Overview:** incoming and outgoing bandwidth, packet rate, and protocol share, with graphs that fill the terminal and cover up to 10 minutes.
-- **Flows:** IPv4 and IPv6 TCP and UDP traffic, by remote address, local address, or flow. Both directions of a connection share one row. The list can be filtered and sorted.
-- **Inspector:** totals, age, rates, and graphs of a single flow.
+- **Flows:** IPv4 and IPv6 TCP and UDP traffic, by remote address, local address, process, or flow. Both directions of a connection share one row. The list can be filtered and sorted.
+- **Inspector:** totals, age, rates, and graphs of a single flow. For a TCP connection of this machine, also its state, latency, retransmissions, and congestion window.
 - **Header capture:** the packets of one flow, live, with an export to PCAP. Payloads are never displayed or saved.
 
 ## Usage
@@ -41,7 +41,7 @@ sudo ./target/release/skarn overview -i eth0
 | Key             | Action                                      |
 | --------------- | ------------------------------------------- |
 | `Tab`           | Switch between Overview and Flows           |
-| `↑` `↓` `Enter` | Select and open an address or a flow        |
+| `↑` `↓` `Enter` | Select and open a row                       |
 | `G`             | Change the grouping                         |
 | `S`             | Change the order of the list                |
 | `/`             | Filter the list                             |
@@ -50,7 +50,7 @@ sudo ./target/release/skarn overview -i eth0
 | `Esc`           | Go back                                     |
 | `?`             | Show all keys                               |
 
-A filter is a list of words that a flow must contain, such as `tcp :443` or `udp 192.0.2.7`. It applies before the grouping, so the totals of an address include only the matching flows.
+A filter is a list of words that a flow must contain, such as `tcp :443` or `firefox udp`. It applies before the grouping, so the totals of a row include only the matching flows.
 
 Flows without packets for 30 seconds are hidden. Press `A` to show them.
 
@@ -61,6 +61,8 @@ Two eBPF programs, attached with TCX, read the incoming and the outgoing packets
 The kernel keeps up to 65,536 flows for each IP version and replaces the least recently used ones when it runs out of space. The interface totals are counted separately, so they stay correct.
 
 To save work, the kernel merges incoming packets of a flow, and lets the network card split large outgoing ones. Skarn counts the packets on the wire, but a header capture shows each large packet once.
+
+The processes and the state of TCP connections come from the sockets of this machine, not from the packets. Skarn reads the sockets once per second, or less often on a machine with thousands of processes, so it can miss the process of a very short connection. Traffic that this machine only forwards, such as that of most containers, has no process. If a local program listens on the same address and port, such as `docker-proxy`, the traffic can appear under it.
 
 **Current limits:** flows are not separated by VLAN. The kernel removes the VLAN tag of an incoming packet before Skarn reads it, so byte counts and captures do not include it. The byte count of incoming tunnel traffic can be slightly low, because Skarn reads only the outer headers of merged packets.
 

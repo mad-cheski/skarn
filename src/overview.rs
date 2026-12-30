@@ -42,6 +42,7 @@ use crate::{
     },
     network::NetworkInterface,
     pcap,
+    sockets::{SocketOwners, Sockets},
 };
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
@@ -84,6 +85,7 @@ pub(crate) fn run(name: &str, flow_active_secs: u64, flow_idle_secs: u64) -> Res
         interface.index == index,
         "Interface {name} changed during attachment"
     );
+    let sockets = Sockets::watch(index)?;
     let overview = Overview {
         started,
         interface: Some(interface),
@@ -93,6 +95,7 @@ pub(crate) fn run(name: &str, flow_active_secs: u64, flow_idle_secs: u64) -> Res
         flow_activity,
         inspector: None,
         packets: None,
+        owners_error: None,
     };
 
     let mut terminal = match ratatui::try_init() {
@@ -113,7 +116,7 @@ pub(crate) fn run(name: &str, flow_active_secs: u64, flow_idle_secs: u64) -> Res
             let flows = flow_reader.read().ok();
             Ok((counter.read()?, flows))
         },
-        capture,
+        FlowSources { capture, sockets },
     );
     drop(terminal);
     let restored = ratatui::try_restore().context("Failed to restore the terminal");
@@ -130,6 +133,8 @@ struct Overview {
     flow_activity: ActivityLimits,
     inspector: Option<Inspector>,
     packets: Option<PacketLog>,
+    /// Why the processes are unknown.
+    owners_error: Option<String>,
 }
 
 /// The live data and, while paused, the frozen copy on the screen.
@@ -202,6 +207,24 @@ impl Display {
         nav.inspector_scroll = 0;
     }
 
+    fn read_connection(&mut self, sockets: &mut Sockets) {
+        let Some(inspector) = &mut self.live.inspector else {
+            return;
+        };
+        if !inspector.is_tcp() {
+            return;
+        }
+        let info = sockets.tcp_info(inspector.flow());
+        inspector.set_connection(&info);
+        // The screen can be paused before the flow is opened.
+        if let Some((overview, _)) = &mut self.paused
+            && let Some(inspector) = &mut overview.inspector
+            && inspector.needs_connection()
+        {
+            inspector.set_connection(&info);
+        }
+    }
+
     /// Opens the packets of the inspected flow. A capture is always live, so this ends a pause.
     fn open_packets(&mut self, nav: &mut Navigation, now: Duration) {
         self.paused = None;
@@ -267,7 +290,7 @@ impl Display {
             return nav.flows.clear_filter();
         }
         if self.live.inspector.is_none() {
-            return nav.flows.close_address() || nav.flows.clear_filter();
+            return nav.flows.close_row() || nav.flows.clear_filter();
         }
         let closes_packets = self.live.packets.is_some();
         let paused = self.paused.as_mut().map(|(overview, _)| overview);
@@ -355,6 +378,12 @@ impl Navigation {
     }
 }
 
+/// Where the details of the open flow come from.
+struct FlowSources {
+    capture: Capture,
+    sockets: Sockets,
+}
+
 fn run_loop(
     terminal: &mut DefaultTerminal,
     name: &str,
@@ -362,8 +391,12 @@ fn run_loop(
     overview: Overview,
     mut read_interface: impl FnMut() -> Option<NetworkInterface>,
     mut read_stats: impl FnMut() -> Result<(Directional<InterfaceStats>, Option<FlowCounters>)>,
-    mut capture: Capture,
+    sources: FlowSources,
 ) -> Result<()> {
+    let FlowSources {
+        mut capture,
+        mut sockets,
+    } = sources;
     let started = overview.started;
     let index = overview.interface.as_ref().map(|interface| interface.index);
     let mut collectors =
@@ -381,6 +414,18 @@ fn run_loop(
         if Instant::now() >= next_refresh {
             next_refresh = refresh_after(next_refresh, Instant::now());
             display.live.interface = read_interface();
+            match sockets.owners() {
+                Some(Ok(owners)) => {
+                    flow_collector.set_owners(owners);
+                    display.live.owners_error = None;
+                }
+                Some(Err(error)) => {
+                    // Old owners could be wrong for a new flow.
+                    flow_collector.set_owners(SocketOwners::default());
+                    display.live.owners_error = Some(format!("{error:#}"));
+                }
+                None => {}
+            }
             let (stats, flows) = match &display.live.interface {
                 Some(interface) if Some(interface.index) == index => {
                     let (stats, flows) = read_stats()?;
@@ -398,6 +443,7 @@ fn run_loop(
                 _ => (None, None),
             };
             display.update(started.elapsed(), stats, flows);
+            display.read_connection(&mut sockets);
             redraw |= display.paused.is_none();
         }
 
@@ -468,7 +514,10 @@ fn run_loop(
             Action::Group => nav.flows.next_group(),
             Action::Sort => nav.flows.next_sort(),
             Action::ToggleInactive => nav.flows.toggle_inactive(),
-            Action::Open => display.enter(&mut nav),
+            Action::Open => {
+                display.enter(&mut nav);
+                display.read_connection(&mut sockets);
+            }
             Action::EditFilter => nav.flows.edit_filter(),
             Action::Type(character) => nav.flows.type_filter(character),
             Action::Erase => nav.flows.erase_filter(),
@@ -555,7 +604,13 @@ fn render(
     let Some(mut fields) = fields else {
         match &overview.packets {
             Some(packets) => packets.render(frame, body, &mut nav.packet_scroll),
-            None => flows::render(frame, body, overview.flows.as_deref(), &mut nav.flows),
+            None => flows::render(
+                frame,
+                body,
+                overview.flows.as_deref(),
+                &mut nav.flows,
+                overview.owners_error.as_deref(),
+            ),
         }
         return;
     };
@@ -610,11 +665,11 @@ fn text_lines(
 
 /// Where the user is, for the title.
 fn view_path(view: View, flows: &FlowList) -> String {
-    match (view, flows.address()) {
+    match (view, flows.opened()) {
         (View::Help, _) => "HELP".to_owned(),
         (View::Overview, _) => "OVERVIEW".to_owned(),
         (View::FlowList | View::Filter, None) => "FLOWS".to_owned(),
-        (View::FlowList | View::Filter, Some(ip)) => format!("FLOWS / {ip}"),
+        (View::FlowList | View::Filter, Some(label)) => format!("FLOWS / {label}"),
         (View::Inspector, _) => "FLOWS / DETAILS".to_owned(),
         (View::Packets, _) => "FLOWS / PACKETS".to_owned(),
     }
@@ -657,7 +712,7 @@ fn help_lines() -> Vec<Line<'static>> {
         key("[S] Change the order of the flows"),
         key("[/] Filter the flows, by words such as tcp :443"),
         key("[A] Show or hide inactive flows"),
-        key("[Enter] Select, then open an address or flow"),
+        key("[Enter] Select, then open a row"),
         key("[C] Capture packet headers of the open flow"),
         key("[S] Save captured headers in the current directory"),
         key("[Esc] Go back, or quit from a tab"),
@@ -668,7 +723,8 @@ fn help_lines() -> Vec<Line<'static>> {
         Line::from("SHARE is the percentage of all bytes in the latest").dim(),
         Line::from("sample. For a protocol, it is of all packets.").dim(),
         Line::from("OTHER is ARP and any protocol without a row.").dim(),
-        Line::from("FLOWS counts the flows of an address in the list.").dim(),
+        Line::from("FLOWS counts the flows of a row in the list.").dim(),
+        Line::from("PROCESS is — for traffic of other machines and containers.").dim(),
         Line::from("REMOTE and LOCAL are the ends of a flow, seen from here.").dim(),
         Line::from("A captured packet can be larger than the MTU.").dim(),
         Line::from("A flow's peak and graphs start when it is opened.").dim(),
@@ -809,6 +865,7 @@ mod tests {
     use crate::{
         metrics::{ProtocolRate, ProtocolRates, TrafficRate},
         monitor::TrafficStats,
+        sockets::{Process, TcpInfo, TcpMetrics},
     };
 
     #[test]
@@ -832,6 +889,7 @@ mod tests {
             flow_activity: ActivityLimits::new(5, 30)?,
             inspector: None,
             packets: None,
+            owners_error: None,
         };
         let mut terminal = Terminal::new(TestBackend::new(64, 14))?;
         let mut nav = Navigation::default();
@@ -1032,6 +1090,7 @@ mod tests {
             flow_activity,
             inspector: None,
             packets: None,
+            owners_error: None,
         };
         let mut terminal = Terminal::new(TestBackend::new(80, 16))?;
         let mut nav = Navigation::default();
@@ -1039,6 +1098,7 @@ mod tests {
         for (selected, column, address) in [
             ("[Remote]", "REMOTE", "10.0.0.250"),
             ("[Local]", "LOCAL", "192.0.2.1"),
+            ("[Process]", "PROCESS", "No local process"),
             ("[Flow]", "FLOW", "TCP 192.0.2.1:443"),
         ] {
             terminal.draw(|frame| {
@@ -1120,8 +1180,8 @@ mod tests {
             let flow_activity = ActivityLimits::new(5, 30)?;
             let mut nav = Navigation::default();
             nav.toggle_tab();
-            nav.flows.next_group();
-            nav.flows.next_group();
+            // Remote, Local, Process, Flow.
+            (0..3).for_each(|_| nav.flows.next_group());
             Ok(Self {
                 collector: FlowCollector::new(started, flow_activity),
                 display: Display {
@@ -1134,6 +1194,7 @@ mod tests {
                         flow_activity,
                         inspector: None,
                         packets: None,
+                        owners_error: None,
                     },
                     paused: None,
                 },
@@ -1437,6 +1498,95 @@ mod tests {
         for late in [900, 1000, 4000] {
             assert_eq!(refresh_after(start, at(late)), at(late + 1000));
         }
+    }
+
+    #[test]
+    fn groups_flows_by_process_and_remembers_a_closed_socket() -> Result<()> {
+        let mut feed = FlowFeed::new()?;
+        let flows = [(1001, 1, 30), (1002, 1, 20), (1003, 1, 10)];
+        let key = |port| crate::monitor::FlowKey {
+            remote: ([10, 0, 0, 1], port).into(),
+            local: ([192, 0, 2, 1], 443).into(),
+            protocol: 6,
+        };
+        let (nginx, curl) = (Process::new(80, "nginx"), Process::new(90, "curl"));
+        feed.collector
+            .set_owners(SocketOwners::of([(key(1001), nginx), (key(1002), curl)]));
+        feed.sample(1, &flows);
+        let wide = feed.screen(110, 24)?.backend().to_string();
+        let row = |port| wide.lines().find(|line| line.contains(port)).unwrap();
+        assert!(row(":1001").contains("nginx") && row(":1002").contains("curl"));
+        assert!(row(":1003").contains(UNAVAILABLE));
+
+        // The sockets are gone, but the flows are still in the list. A new flow with the same
+        // ends can belong to another process.
+        feed.collector.set_owners(SocketOwners::default());
+        feed.sample(2, &[(1001, 1, 60), (1002, 2, 25), (1003, 1, 11)]);
+        feed.nav.flows.type_filter('n');
+        "ginx".chars().for_each(|c| feed.nav.flows.type_filter(c));
+        let screen = feed.text()?;
+        assert!(screen.contains(":1001") && !screen.contains(":1002"));
+        feed.nav.flows.clear_filter();
+
+        (0..3).for_each(|_| feed.nav.flows.next_group());
+        let screen = feed.text()?;
+        assert!(screen.contains("[Process]") && screen.contains("● nginx (80) "));
+        assert!(screen.contains("● No local process") && !screen.contains("curl"));
+        feed.display.enter(&mut feed.nav);
+        feed.display.enter(&mut feed.nav);
+        let screen = feed.text()?;
+        assert!(screen.contains("SKARN / FLOWS / nginx (80)"));
+        assert!(screen.contains(":1001") && !screen.contains(":1003"));
+        assert!(feed.display.back(&mut feed.nav));
+        assert!(feed.highlighted()?.contains("nginx (80)"));
+        Ok(())
+    }
+
+    #[test]
+    fn inspector_shows_the_connection_until_it_closes() -> Result<()> {
+        let mut feed = FlowFeed::new()?;
+        feed.sample(1, &[(1001, 1, 1000)]);
+        feed.display.enter(&mut feed.nav);
+        feed.display.enter(&mut feed.nav);
+        let set = |feed: &mut FlowFeed, info| {
+            let inspector = feed.display.live.inspector.as_mut().unwrap();
+            inspector.set_connection(&info);
+            feed.text()
+        };
+        assert!(set(&mut feed, Ok(None))?.contains("CONNECTION  No socket on this machine"));
+        let info = TcpInfo {
+            state: "ESTABLISHED",
+            metrics: Some(TcpMetrics {
+                rtt: Some(Duration::from_micros(12_340)),
+                rtt_variation: Duration::from_micros(800),
+                minimum_rtt: None,
+                retransmitted: 30,
+                data_segments_sent: 1000,
+                congestion_window: 10,
+                segment_size: 1448,
+                algorithm: "cubic".to_owned(),
+            }),
+        };
+        let screen = set(&mut feed, Ok(Some(info)))?;
+        for value in [
+            "Process —    First seen",
+            "CONNECTION  ESTABLISHED  cubic",
+            "RTT 12.3 ms ± 800 µs    Min RTT —    Retransmitted 30 (3.0%)",
+            "Window 10 × 1448 B",
+        ] {
+            assert!(screen.contains(value), "{value} missing in\n{screen}");
+        }
+        let ending = TcpInfo {
+            state: "TIME WAIT",
+            metrics: None,
+        };
+        let screen = set(&mut feed, Ok(Some(ending)))?;
+        assert!(screen.contains("CONNECTION  TIME WAIT") && screen.contains("RTT 12.3 ms"));
+        let screen = set(&mut feed, Ok(None))?;
+        assert!(screen.contains("CONNECTION  CLOSED") && screen.contains("RTT 12.3 ms"));
+        let screen = set(&mut feed, Err(anyhow::anyhow!("no permission")))?;
+        assert!(screen.contains("CONNECTION  no permission"));
+        Ok(())
     }
 
     #[test]

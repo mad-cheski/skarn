@@ -5,6 +5,7 @@ mod monitor;
 mod network;
 mod overview;
 mod pcap;
+mod sockets;
 
 use anyhow::Result;
 use clap::Parser;
