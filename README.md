@@ -5,25 +5,27 @@
 Skarn shows the traffic of a Linux network interface, live and in the terminal. It counts packets inside the kernel and reads only the totals, instead of copying every packet to userspace.
 
 ```text
- SKARN / OVERVIEW                                                veth0 | 00:00:04
- --------------------------------------------------------------------------------
+ SKARN / FLOWS                                                 enp4s0 | 00:02:30
+ ───────────────────────────────────────────────────────────────────────────────
 
  Overview      [Flows]   [Tab]
 
- [G] Group by  Remote  Local  [Flow]  [A] Show inactive  [Enter] Select
- FLOW                                            IN Mbps OUT Mbps  SHARE    STATE
- TCP 192.0.2.1:9000 ↔ 192.0.2.2:52344               0.03    20.90  90.0%   ACTIVE
- UDP [2001:db8::1]:9001                             0.44     0.13  10.0%   ACTIVE
-   ↔ [2001:db8::2]:40000
+ [G] Group by  Remote  Local  [Flow]  [S] Sort In+Out
+ [/] Filter  [A] Show inactive  [Enter] Select
+   FLOW                                                     ▼IN      ▼OUT  SHARE
+ ● TCP 192.0.2.1:51544 ↔ 198.51.100.7:443              132 Mbps 2.76 Mbps  84.1%
+ ● UDP [2001:db8::1]:40000                            23.8 Mbps  495 Kbps  15.1%
+     ↔ [2001:db8::2]:443
+ ◐ TCP 192.0.2.1:22 ↔ 192.0.2.20:52344                 758 Kbps 15.8 Kbps   0.5%
 
- --------------------------------------------------------------------------------
+ ───────────────────────────────────────────────────────────────────────────────
  [Q] Quit  [P] Pause  [R] Reset stats  [?] Help
 ```
 
 ## Features
 
-- **Overview:** incoming and outgoing bandwidth, packet rate, and protocol share, with 60-second graphs.
-- **Flows:** IPv4 and IPv6 TCP and UDP traffic, by remote address, local address, or flow. Both directions of a connection share one row.
+- **Overview:** incoming and outgoing bandwidth, packet rate, and protocol share, with graphs that fill the terminal and cover up to 10 minutes.
+- **Flows:** IPv4 and IPv6 TCP and UDP traffic, by remote address, local address, or flow. Both directions of a connection share one row. The list can be filtered and sorted.
 - **Inspector:** totals, age, rates, and graphs of a single flow.
 - **Header capture:** the packets of one flow, live, with an export to PCAP. Payloads are never displayed or saved.
 
@@ -41,10 +43,14 @@ sudo ./target/release/skarn overview -i eth0
 | `Tab`           | Switch between Overview and Flows           |
 | `↑` `↓` `Enter` | Select and open an address or a flow        |
 | `G`             | Change the grouping                         |
+| `S`             | Change the order of the list                |
+| `/`             | Filter the list                             |
 | `C`             | Capture the headers of the open flow        |
 | `S`             | Save the captured headers to a `.pcap` file |
 | `Esc`           | Go back                                     |
 | `?`             | Show all keys                               |
+
+A filter is a list of words that a flow must contain, such as `tcp :443` or `udp 192.0.2.7`. It applies before the grouping, so the totals of an address include only the matching flows.
 
 Flows without packets for 30 seconds are hidden. Press `A` to show them.
 

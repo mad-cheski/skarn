@@ -1,6 +1,6 @@
 mod collector;
 
-pub(crate) use self::collector::{Collector, calculate_rate, counter_delta, packet_share};
+pub(crate) use self::collector::{Collector, calculate_rate, counter_delta, percentage};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct TrafficRate {

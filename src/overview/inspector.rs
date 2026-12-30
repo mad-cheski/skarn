@@ -95,7 +95,12 @@ impl Inspector {
         self.status = Status::Tracked;
     }
 
-    pub(super) fn lines(&self, elapsed: Duration, width: usize) -> Vec<Line<'static>> {
+    pub(super) fn lines(
+        &self,
+        elapsed: Duration,
+        width: usize,
+        spare: usize,
+    ) -> Vec<Line<'static>> {
         let FlowDetail { key, counters, .. } = self.flow;
         let tracked = self.status == Status::Tracked;
         let (state, state_color) = match self.status {
@@ -181,7 +186,7 @@ impl Inspector {
             width,
         ));
         lines.push(Line::default());
-        lines.extend(charts::lines(&self.history, elapsed, width));
+        lines.extend(charts::lines(&self.history, elapsed, width, spare));
         lines
     }
 

@@ -80,11 +80,11 @@ fn protocol_rate(stats: TrafficStats, elapsed: Duration) -> ProtocolRate {
     }
 }
 
-pub(crate) fn packet_share(packets: u64, total_packets: u64) -> f64 {
-    if total_packets == 0 {
+pub(crate) fn percentage(part: u64, total: u64) -> f64 {
+    if total == 0 {
         0.0
     } else {
-        packets as f64 * 100.0 / total_packets as f64
+        part as f64 * 100.0 / total as f64
     }
 }
 

@@ -5,9 +5,9 @@ use ratatui::{
     text::{Line, Span},
 };
 
-use super::{UNAVAILABLE, charts, format_bytes, theme};
+use super::{UNAVAILABLE, charts, format_bytes, theme, units};
 use crate::{
-    metrics::{ProtocolRate, ProtocolRates, Snapshot, TrafficRate, packet_share},
+    metrics::{ProtocolRate, ProtocolRates, Snapshot, TrafficRate, percentage},
     monitor::{Direction, Directional, TrafficStats},
 };
 
@@ -84,10 +84,12 @@ impl Row {
 }
 
 fn rate_quantities(rate: TrafficRate) -> Quantities {
+    // A fixed width keeps the columns still when the unit changes.
+    let (number, unit) = units::bandwidth(rate.mbps);
     [
         Quantity {
-            number: format!("{:.2}", rate.mbps),
-            unit: "Mbps".to_owned(),
+            number: format!("{number:>4}"),
+            unit: format!("{unit:<4}"),
             color: theme::BANDWIDTH,
         },
         Quantity {
@@ -148,7 +150,7 @@ pub(super) fn protocol_lines(
         let rates = stats
             .map(|stats| Directional::from_fn(|direction| protocol(stats[direction].protocols)));
         let share = stats.zip(rates).map(|(stats, rates)| {
-            let share = packet_share(
+            let share = percentage(
                 rates.ingress.packets + rates.egress.packets,
                 stats.ingress.interval_packets + stats.egress.interval_packets,
             );

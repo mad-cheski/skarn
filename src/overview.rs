@@ -1,9 +1,11 @@
 mod capture;
 mod charts;
 mod flows;
+mod input;
 mod inspector;
 mod theme;
 mod traffic;
+mod units;
 
 use std::{
     io::{IsTerminal, stdin, stdout},
@@ -18,7 +20,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{self, Event};
 use ratatui::{
     DefaultTerminal, Frame,
     layout::{Constraint, Layout},
@@ -31,6 +33,7 @@ use tokio::runtime::Builder;
 use self::capture::PacketLog;
 use self::charts::TrafficHistory;
 use self::flows::{ActivityLimits, FlowCollector, FlowList, FlowSample};
+use self::input::{Action, View};
 use self::inspector::Inspector;
 use crate::{
     metrics::{Collector, Snapshot},
@@ -260,8 +263,11 @@ impl Display {
         if nav.tab != Tab::Flows {
             return false;
         }
+        if nav.view(self.shown()) == View::Filter {
+            return nav.flows.clear_filter();
+        }
         if self.live.inspector.is_none() {
-            return nav.flows.close_address();
+            return nav.flows.close_address() || nav.flows.clear_filter();
         }
         let closes_packets = self.live.packets.is_some();
         let paused = self.paused.as_mut().map(|(overview, _)| overview);
@@ -332,20 +338,20 @@ impl Navigation {
         };
     }
 
-    fn packets_open(&self, display: &Display) -> bool {
-        !self.help && self.tab == Tab::Flows && display.shown().packets.is_some()
-    }
-
-    fn inspector_open(&self, display: &Display) -> bool {
-        let overview = display.shown();
-        !self.help
-            && self.tab == Tab::Flows
-            && overview.inspector.is_some()
-            && overview.packets.is_none()
-    }
-
-    fn flow_list_open(&self, display: &Display) -> bool {
-        !self.help && self.tab == Tab::Flows && display.shown().inspector.is_none()
+    fn view(&self, overview: &Overview) -> View {
+        if self.help {
+            View::Help
+        } else if self.tab == Tab::Overview {
+            View::Overview
+        } else if overview.packets.is_some() {
+            View::Packets
+        } else if overview.inspector.is_some() {
+            View::Inspector
+        } else if self.flows.editing_filter() {
+            View::Filter
+        } else {
+            View::FlowList
+        }
     }
 }
 
@@ -373,14 +379,14 @@ fn run_loop(
 
     while !shutdown.load(Ordering::Relaxed) {
         if Instant::now() >= next_refresh {
-            next_refresh = Instant::now() + REFRESH_INTERVAL;
+            next_refresh = refresh_after(next_refresh, Instant::now());
             display.live.interface = read_interface();
             let (stats, flows) = match &display.live.interface {
                 Some(interface) if Some(interface.index) == index => {
                     let (stats, flows) = read_stats()?;
                     let flows = flow_collector.sample(
                         flows,
-                        total_packets(&stats),
+                        total_bytes(&stats),
                         Instant::now(),
                         flows::monotonic_now()?,
                     );
@@ -422,110 +428,76 @@ fn run_loop(
             continue;
         }
 
-        match event::read()? {
-            Event::Resize(..) => redraw = true,
-            Event::Key(key) if key.kind != KeyEventKind::Release => match key.code {
-                KeyCode::Esc if key.kind == KeyEventKind::Press => {
-                    if !display.back(&mut nav) {
-                        return Ok(());
-                    }
-                    redraw = true;
-                }
-                KeyCode::Char('q' | 'Q') => return Ok(()),
-                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+        let action = match event::read()? {
+            Event::Resize(..) => {
+                redraw = true;
+                continue;
+            }
+            Event::Key(key) => input::action(key, nav.view(display.shown())),
+            _ => None,
+        };
+        let Some(action) = action else { continue };
+        redraw = true;
+        match action {
+            Action::Quit => return Ok(()),
+            Action::Back => {
+                if !display.back(&mut nav) {
                     return Ok(());
                 }
-                KeyCode::Char('p' | 'P') if key.kind == KeyEventKind::Press => {
-                    display.toggle_pause(started.elapsed());
-                    redraw = true;
+            }
+            Action::Pause => display.toggle_pause(started.elapsed()),
+            Action::Reset => {
+                let (baseline, flows) = read_stats()?;
+                let now = Instant::now();
+                for direction in Direction::BOTH {
+                    collectors[direction].reset(baseline[direction], now);
                 }
-                KeyCode::Char('r' | 'R')
-                    if key.kind == KeyEventKind::Press
-                        && !key
-                            .modifiers
-                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-                {
-                    let (baseline, flows) = read_stats()?;
-                    let now = Instant::now();
-                    for direction in Direction::BOTH {
-                        collectors[direction].reset(baseline[direction], now);
-                    }
-                    let monotonic_now = flows::monotonic_now()?;
-                    let flows =
-                        flow_collector.reset(flows, total_packets(&baseline), now, monotonic_now);
-                    display.reset(flows, monotonic_now);
-                    capture.select(display.captured_flow())?;
-                    next_refresh = now + REFRESH_INTERVAL;
-                    redraw = true;
-                }
-                KeyCode::Char('?') if key.kind == KeyEventKind::Press => {
-                    nav.help = !nav.help;
-                    nav.help_scroll = 0;
-                    redraw = true;
-                }
-                KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right
-                    if !nav.help && key.kind == KeyEventKind::Press =>
-                {
-                    nav.toggle_tab();
-                    redraw = true;
-                }
-                KeyCode::Char('g' | 'G')
-                    if nav.flow_list_open(&display) && key.kind == KeyEventKind::Press =>
-                {
-                    nav.flows.next_group();
-                    redraw = true;
-                }
-                KeyCode::Char('a' | 'A')
-                    if nav.flow_list_open(&display)
-                        && key.kind == KeyEventKind::Press
-                        && !key
-                            .modifiers
-                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-                {
-                    nav.flows.toggle_inactive();
-                    redraw = true;
-                }
-                KeyCode::Char('c' | 'C')
-                    if nav.inspector_open(&display)
-                        && key.kind == KeyEventKind::Press
-                        && !key.modifiers.contains(KeyModifiers::ALT) =>
-                {
-                    display.open_packets(&mut nav, flows::monotonic_now()?);
-                    redraw = true;
-                }
-                KeyCode::Char('s' | 'S')
-                    if nav.packets_open(&display)
-                        && key.kind == KeyEventKind::Press
-                        && !key
-                            .modifiers
-                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-                {
-                    let wall_clock = SystemTime::now().duration_since(UNIX_EPOCH)?;
-                    let clock_offset = wall_clock.saturating_sub(flows::monotonic_now()?);
-                    display.save_packets(Path::new("."), clock_offset);
-                    redraw = true;
-                }
-                KeyCode::Enter
-                    if nav.flow_list_open(&display) && key.kind == KeyEventKind::Press =>
-                {
-                    display.enter(&mut nav);
-                    redraw = true;
-                }
-                KeyCode::Up | KeyCode::Down => {
-                    display.arrow(&mut nav, key.code == KeyCode::Down);
-                    redraw = true;
-                }
-                _ => {}
-            },
-            _ => {}
+                let monotonic_now = flows::monotonic_now()?;
+                let flows = flow_collector.reset(flows, total_bytes(&baseline), now, monotonic_now);
+                display.reset(flows, monotonic_now);
+                capture.select(display.captured_flow())?;
+                next_refresh = now + REFRESH_INTERVAL;
+            }
+            Action::Help => {
+                nav.help = !nav.help;
+                nav.help_scroll = 0;
+            }
+            Action::SwitchTab => nav.toggle_tab(),
+            Action::Up => display.arrow(&mut nav, false),
+            Action::Down => display.arrow(&mut nav, true),
+            Action::Group => nav.flows.next_group(),
+            Action::Sort => nav.flows.next_sort(),
+            Action::ToggleInactive => nav.flows.toggle_inactive(),
+            Action::Open => display.enter(&mut nav),
+            Action::EditFilter => nav.flows.edit_filter(),
+            Action::Type(character) => nav.flows.type_filter(character),
+            Action::Erase => nav.flows.erase_filter(),
+            Action::ApplyFilter => nav.flows.apply_filter(),
+            Action::Capture => display.open_packets(&mut nav, flows::monotonic_now()?),
+            Action::Save => {
+                let wall_clock = SystemTime::now().duration_since(UNIX_EPOCH)?;
+                let clock_offset = wall_clock.saturating_sub(flows::monotonic_now()?);
+                display.save_packets(Path::new("."), clock_offset);
+            }
         }
     }
 
     Ok(())
 }
 
-fn total_packets(stats: &Directional<InterfaceStats>) -> u64 {
-    stats.ingress.total.packets + stats.egress.total.packets
+/// Keeps a fixed pace, so every second of the graphs has a sample. After a delay it starts
+/// over, because a rate measured over a very short time is not reliable.
+fn refresh_after(previous: Instant, now: Instant) -> Instant {
+    let next = previous + REFRESH_INTERVAL;
+    if next < now + REFRESH_INTERVAL / 2 {
+        now + REFRESH_INTERVAL
+    } else {
+        next
+    }
+}
+
+fn total_bytes(stats: &Directional<InterfaceStats>) -> u64 {
+    stats.ingress.total.bytes + stats.egress.total.bytes
 }
 
 fn render(
@@ -542,31 +514,21 @@ fn render(
     }
 
     let width = usize::from(area.width);
-    let mut header = header_lines(name, elapsed, width, nav.tab, paused);
+    let view = nav.view(overview);
+    let path = view_path(view, &nav.flows);
+    let mut header = header_lines(name, &path, elapsed, width, nav.tab, paused);
     let mut footer = shortcut_lines(paused, width);
-    let fields = if nav.help {
-        Some(help_lines())
-    } else if nav.tab == Tab::Overview {
-        let mut fields = interface_lines(overview.interface.as_ref(), width);
-        fields.extend(traffic::interface_lines(overview.stats, width));
-        fields.push(Line::default());
-        fields.extend(charts::lines(&overview.history, elapsed, width));
-        fields.push(Line::default());
-        fields.extend(traffic::protocol_lines(overview.stats, width));
-        Some(fields)
-    } else if overview.packets.is_some() {
-        None
-    } else {
-        overview
-            .inspector
-            .as_ref()
-            .map(|inspector| inspector.lines(elapsed, width))
-    };
+    let mut fields = text_lines(view, overview, elapsed, width, 0);
     // In a narrow terminal, Flows can use two lines for controls and three for a flow.
     let body_rows = fields.as_ref().map_or(6, |fields| {
         fields.iter().filter(|line| !line.spans.is_empty()).count()
     });
     let height = usize::from(area.height);
+    // The graphs take the lines that nothing else uses, except two around the tabs.
+    let used = fields.as_ref().map_or(height, Vec::len) + header.len() + footer.len() + 2;
+    if used < height {
+        fields = text_lines(view, overview, elapsed, width, height - used);
+    }
     if fields.is_some() && body_rows + header.len() + footer.len() > height {
         footer.remove(0);
     }
@@ -618,6 +580,46 @@ fn render(
     frame.render_widget(Paragraph::new(fields).scroll((*scroll, 0)), body);
 }
 
+/// The content of a view that is only text. `spare` is the number of lines that its graphs
+/// can use beyond their smallest size.
+fn text_lines(
+    view: View,
+    overview: &Overview,
+    elapsed: Duration,
+    width: usize,
+    spare: usize,
+) -> Option<Vec<Line<'static>>> {
+    match view {
+        View::Help => Some(help_lines()),
+        View::Overview => {
+            let mut lines = interface_lines(overview.interface.as_ref(), width);
+            lines.extend(traffic::interface_lines(overview.stats, width));
+            lines.push(Line::default());
+            lines.extend(charts::lines(&overview.history, elapsed, width, spare));
+            lines.push(Line::default());
+            lines.extend(traffic::protocol_lines(overview.stats, width));
+            Some(lines)
+        }
+        View::Inspector => overview
+            .inspector
+            .as_ref()
+            .map(|inspector| inspector.lines(elapsed, width, spare)),
+        View::FlowList | View::Filter | View::Packets => None,
+    }
+}
+
+/// Where the user is, for the title.
+fn view_path(view: View, flows: &FlowList) -> String {
+    match (view, flows.address()) {
+        (View::Help, _) => "HELP".to_owned(),
+        (View::Overview, _) => "OVERVIEW".to_owned(),
+        (View::FlowList | View::Filter, None) => "FLOWS".to_owned(),
+        (View::FlowList | View::Filter, Some(ip)) => format!("FLOWS / {ip}"),
+        (View::Inspector, _) => "FLOWS / DETAILS".to_owned(),
+        (View::Packets, _) => "FLOWS / PACKETS".to_owned(),
+    }
+}
+
 fn shortcut_lines(paused: bool, width: usize) -> Vec<Line<'static>> {
     let pause = if paused { "[P] Resume" } else { "[P] Pause" };
     let dim = Style::new().dim();
@@ -634,7 +636,7 @@ fn shortcut_lines(paused: bool, width: usize) -> Vec<Line<'static>> {
     let mut full = Line::from(quit.clone());
     full.push_span("  ");
     full.extend(other.clone());
-    let mut lines = vec![Line::from("-".repeat(width)).dim()];
+    let mut lines = vec![Line::from("─".repeat(width)).dim()];
     if full.width() <= width {
         lines.push(full);
     } else {
@@ -652,6 +654,8 @@ fn help_lines() -> Vec<Line<'static>> {
         key("[R] Reset stats and clear the graphs"),
         key("[Tab] or [←] [→] Switch tabs"),
         key("[G] Change the grouping in Flows"),
+        key("[S] Change the order of the flows"),
+        key("[/] Filter the flows, by words such as tcp :443"),
         key("[A] Show or hide inactive flows"),
         key("[Enter] Select, then open an address or flow"),
         key("[C] Capture packet headers of the open flow"),
@@ -660,10 +664,11 @@ fn help_lines() -> Vec<Line<'static>> {
         key("[?] or [Esc] Close help"),
         key("[↑] [↓] Select a flow or scroll"),
         Line::default(),
-        Line::from("SHARE is the percentage of all packets").dim(),
-        Line::from("in the latest sample.").dim(),
+        Line::from("● active  ◐ idle  ○ inactive  ▼ order of the list").dim(),
+        Line::from("SHARE is the percentage of all bytes in the latest").dim(),
+        Line::from("sample. For a protocol, it is of all packets.").dim(),
         Line::from("OTHER is ARP and any protocol without a row.").dim(),
-        Line::from("FLOWS counts entries included by the filter.").dim(),
+        Line::from("FLOWS counts the flows of an address in the list.").dim(),
         Line::from("REMOTE and LOCAL are the ends of a flow, seen from here.").dim(),
         Line::from("A captured packet can be larger than the MTU.").dim(),
         Line::from("A flow's peak and graphs start when it is opened.").dim(),
@@ -672,6 +677,7 @@ fn help_lines() -> Vec<Line<'static>> {
 
 fn header_lines(
     name: &str,
+    path: &str,
     elapsed: Duration,
     width: usize,
     tab: Tab,
@@ -684,23 +690,27 @@ fn header_lines(
         seconds / 60 % 60,
         seconds % 60
     );
-    let title = "SKARN / OVERVIEW";
+    let title = theme::section(format!("SKARN / {path}"));
     // The clock stops while the display is paused.
-    let time = if paused {
-        time.fg(theme::WARNING).bold()
+    let status = if paused {
+        Line::from(vec![
+            " PAUSED ".fg(theme::WARNING).bold().reversed(),
+            "  ".into(),
+            time.fg(theme::WARNING).bold(),
+        ])
     } else {
-        time.into()
+        Line::from(time)
     };
-    let title_width = title.len() + time.width();
-    let title = theme::section(title);
-    let mut lines = if width > title_width {
-        let gap = width - title_width;
-        vec![Line::from(vec![title, " ".repeat(gap).into(), time])]
+    let used = title.width() + status.width();
+    let mut lines = if width > used {
+        let mut line = Line::from(vec![title, " ".repeat(width - used).into()]);
+        line.extend(status);
+        vec![line]
     } else {
-        vec![Line::from(title), Line::from(time)]
+        vec![Line::from(title), status]
     };
 
-    lines.push(Line::from("-".repeat(width)).dim());
+    lines.push(Line::from("─".repeat(width)).dim());
     lines.push(Line::from(vec![
         tab_label("Overview", tab == Tab::Overview),
         "      ".into(),
@@ -828,7 +838,7 @@ mod tests {
 
         terminal.draw(|frame| render(frame, "eth0", Duration::ZERO, &overview, &mut nav, false))?;
         let first = terminal.backend().to_string();
-        assert!(first.contains("0.00 Mbps"));
+        assert!(first.contains(" 0 bps "));
         assert!(first.lines().any(|row| {
             ["Total", " 0 B ", " 0 packets"]
                 .iter()
@@ -892,9 +902,9 @@ mod tests {
         assert!(second.contains("fe80::1/64"));
         assert!(second.find("INTERFACE").unwrap() < second.find("TRAFFIC").unwrap());
         for values in [
-            ["Current", "8.00 Mbps", "0.50 Mbps"],
+            ["Current", "8.00 Mbps", "500 Kbps"],
             ["Average", "4.00 Mbps", "6 pps"],
-            ["Peak", "10.00 Mbps", "9 pps"],
+            ["Peak", "10.0 Mbps", "9 pps"],
             ["Total", "1.00 GiB", "13 packets"],
         ] {
             assert!(
@@ -930,10 +940,10 @@ mod tests {
         let bandwidth = dashboard.find("BANDWIDTH").unwrap();
         let packets = dashboard.find("PACKETS IN").unwrap();
         assert!(ingress < bandwidth && bandwidth < packets);
-        assert_eq!(dashboard.matches("Last 60s").count(), 4);
+        assert_eq!(dashboard.matches("Last 1m 04s").count(), 4);
         assert!(dashboard.matches("1G ┤").count() == 2);
-        assert!(dashboard.contains("╭"));
-        assert!(dashboard.contains("█"));
+        // The peak fills the whole height of the graph, between two samples of zero.
+        assert!(dashboard.contains("⡇") && dashboard.contains("⢀⣇"));
         let protocols = dashboard.find("PROTOCOL").unwrap();
         let footer = dashboard.find("[Q] Quit").unwrap();
         assert!(packets < protocols && protocols < footer);
@@ -1009,7 +1019,7 @@ mod tests {
                 ]
                 .into(),
             ),
-            16_163,
+            10_151_000,
             started + Duration::from_secs(1),
             sampled_at,
         );
@@ -1053,13 +1063,13 @@ mod tests {
             assert!(screen.contains("[A] Show inactive"));
             assert!(!screen.contains("10.0.0.99") && !screen.contains("192.0.2.99"));
             assert!(screen.lines().any(|line| {
-                [column, "IN Mbps", "OUT Mbps", "SHARE", "STATE"]
+                [column, "▼IN", "▼OUT", "SHARE"]
                     .iter()
                     .all(|field| line.contains(field))
                     && line.contains("FLOWS") == (column != "FLOW")
             }));
             assert!(screen.lines().any(|line| {
-                [address, "42.31", "0.00", "52.1%", "ACTIVE"]
+                ["● ", address, "42.3 Mbps", "0 bps", "52.1%"]
                     .iter()
                     .all(|field| line.contains(field))
             }));
@@ -1079,11 +1089,7 @@ mod tests {
         })?;
         let screen = terminal.backend().to_string();
         assert!(screen.contains("[A] Hide inactive"));
-        assert!(
-            screen
-                .lines()
-                .any(|line| line.contains("10.0.0.99") && line.contains("INACTIVE"))
-        );
+        assert!(screen.lines().any(|line| line.contains("○ 10.0.0.99")));
         Ok(())
     }
 
@@ -1241,11 +1247,11 @@ mod tests {
         for value in [
             "TCP 192.0.2.1:443 ↔ 10.0.0.1:1001  ACTIVE",
             "First seen 1s ago    Last seen 0s ago    Share 100.0%",
-            "Current    16.00 Mbps   2000 pps",
-            "Average    24.00 Mbps   3000 pps",
-            "Peak       16.00 Mbps   2000 pps",
-            "Total       2.86 MiB    3000 packets",
-            "Avg packet  1000 B ",
+            "Current    16.0 Mbps   2000 pps",
+            "Average    24.0 Mbps   3000 pps",
+            "Peak       16.0 Mbps   2000 pps",
+            "Total      2.86 MiB    3000 packets",
+            "Avg packet 1000 B ",
             "BANDWIDTH",
             "20M ┤",
         ] {
@@ -1255,14 +1261,14 @@ mod tests {
         feed.sample(4, &[(2000, 3, 5)]);
         let screen = feed.text()?;
         assert!(screen.contains("EVICTED") && screen.contains(" 3000 packets"));
-        assert!(screen.contains("Last seen 2s ago") && screen.contains("Current        —"));
+        assert!(screen.contains("Last seen 2s ago") && screen.contains("Current       —"));
 
         feed.sample(5, &[(1001, 5, 7)]);
         let screen = feed.text()?;
         assert!(screen.contains("ACTIVE") && screen.contains(" 7 packets"));
         assert!(screen.contains("First seen 0s ago"));
         // The new instance does not inherit the old peak or graph.
-        assert!(screen.contains("Peak       0.06 Mbps   7 pps"));
+        assert!(screen.contains("Peak       56.0 Kbps   7 pps"));
         assert!(!screen.contains("20M ┤"));
 
         feed.display.update(Duration::from_secs(6), None, None);
@@ -1330,9 +1336,9 @@ mod tests {
         for _ in 0..2 {
             let screen = feed.text()?;
             assert!(screen.contains(" 4000 packets"));
-            assert!(screen.contains("Current     0.00 Mbps      0 pps"));
-            assert!(screen.contains("Peak        0.00 Mbps      0 pps"));
-            assert!(!screen.contains('─') && !screen.contains('█'));
+            assert!(screen.contains("Current       0 bps       0 pps"));
+            assert!(screen.contains("Peak          0 bps       0 pps"));
+            assert!(!screen.contains(|c| ('⠁'..='⣿').contains(&c)));
             feed.display.toggle_pause(time);
         }
         Ok(())
@@ -1398,6 +1404,75 @@ mod tests {
     }
 
     #[test]
+    fn filter_narrows_the_list_and_escape_removes_it() -> Result<()> {
+        let mut feed = FlowFeed::new()?;
+        feed.sample(1, &[(1001, 1, 30), (1002, 1, 20)]);
+        feed.nav.flows.edit_filter();
+        assert_eq!(feed.nav.view(feed.display.shown()), View::Filter);
+        ":1002".chars().for_each(|c| feed.nav.flows.type_filter(c));
+        let screen = feed.text()?;
+        assert!(screen.contains("FILTER  :1002") && screen.contains("[Esc] Clear"));
+        assert!(screen.contains("10.0.0.1:1002") && !screen.contains("10.0.0.1:1001"));
+
+        feed.nav.flows.type_filter('x');
+        assert!(feed.text()?.contains("No flows match the filter"));
+        feed.nav.flows.erase_filter();
+        feed.nav.flows.apply_filter();
+        feed.display.enter(&mut feed.nav);
+        assert!(feed.highlighted()?.contains(":1002"));
+
+        // Escape removes the filter before it can quit.
+        assert!(feed.display.back(&mut feed.nav));
+        assert!(feed.text()?.contains("10.0.0.1:1001"));
+        assert!(!feed.display.back(&mut feed.nav));
+        Ok(())
+    }
+
+    #[test]
+    fn refreshes_at_a_fixed_pace_and_recovers_from_a_delay() {
+        let start = Instant::now();
+        let at = |milliseconds| start + Duration::from_millis(milliseconds);
+        assert_eq!(refresh_after(start, at(3)), at(1000));
+        assert_eq!(refresh_after(start, at(400)), at(1000));
+        for late in [900, 1000, 4000] {
+            assert_eq!(refresh_after(start, at(late)), at(late + 1000));
+        }
+    }
+
+    #[test]
+    fn title_shows_the_view_and_the_pause() -> Result<()> {
+        let mut feed = FlowFeed::new()?;
+        feed.sample(1, &[(1001, 1, 30)]);
+        assert!(feed.text()?.contains("SKARN / FLOWS  "));
+        assert!(!feed.text()?.contains("PAUSED"));
+        feed.display.toggle_pause(Duration::from_secs(1));
+        assert!(feed.text()?.contains(" PAUSED   eth0 | "));
+        feed.nav.help = true;
+        assert!(feed.text()?.contains("SKARN / HELP"));
+        Ok(())
+    }
+
+    #[test]
+    fn graphs_use_the_whole_screen() -> Result<()> {
+        let mut feed = FlowFeed::new()?;
+        feed.nav.toggle_tab();
+        feed.sample(1, &[]);
+        for (width, height) in [(80, 24), (100, 30), (200, 60)] {
+            let screen = feed.screen(width, height)?.backend().to_string();
+            let lines: Vec<_> = screen.lines().collect();
+            let blank = lines
+                .iter()
+                .rev()
+                .take_while(|line| !line.contains("OTHER"))
+                .filter(|line| line.trim_matches(['"', ' ']).is_empty())
+                .count();
+            assert_eq!(blank, 0, "{screen}");
+            assert!(screen.contains("INTERFACE") && screen.contains("OTHER"));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn colors_states_and_highlights_the_whole_selected_row() -> Result<()> {
         let mut feed = FlowFeed::new()?;
         feed.sample(1, &[(1001, 1, 30), (1002, 1, 20)]);
@@ -1448,13 +1523,13 @@ mod tests {
             .update(time, Some(Directional::default()), flows);
 
         for (width, flow) in [
-            (80, "UDP 255.255.255.255:65535↔255.255.255.255:65535 "),
-            (86, "UDP 255.255.255.255:65535 ↔ 255.255.255.255:65535 "),
+            (80, "● UDP 255.255.255.255:65535 ↔ 255.255.255.255:65535 "),
+            (86, "● UDP 255.255.255.255:65535↔255.255.255.255:65535 "),
         ] {
             let screen = feed.screen(width, 24)?.backend().to_string();
             assert!(
                 screen.lines().any(|line| {
-                    [flow, "9999.99 ", " 0.00 ", "100.0%", " ACTIVE"]
+                    [flow, "10.0 Gbps ", " 0 bps ", "100.0%"]
                         .iter()
                         .all(|value| line.contains(value))
                 }),
@@ -1557,7 +1632,7 @@ mod tests {
         assert!(feed.display.captured_flow().is_none());
         assert!(feed.text()?.contains("[C] Capture packets"));
         assert!(feed.display.back(&mut feed.nav));
-        assert!(feed.nav.flow_list_open(&feed.display));
+        assert!(feed.nav.view(&feed.display.live) == View::FlowList);
         Ok(())
     }
 

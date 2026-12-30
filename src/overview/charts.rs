@@ -5,15 +5,28 @@ use ratatui::{
     text::Line,
 };
 
-use super::theme;
+use super::{theme, units};
 use crate::{
     metrics::Snapshot,
     monitor::{Direction, Directional},
 };
 
-const WINDOW_SECONDS: usize = 60;
-const BANDWIDTH_HEIGHT: usize = 4;
+const HISTORY_SECONDS: usize = 600;
 const COLUMN_GAP: usize = 4;
+const LABEL_WIDTH: usize = 4;
+/// The label, a space and the axis.
+const GUTTER: usize = LABEL_WIDTH + 2;
+/// Every character holds two samples, side by side.
+const SAMPLES_PER_COLUMN: usize = 2;
+const DOTS_PER_ROW: usize = 4;
+/// Dots of a braille character for each sample, from the bottom up.
+const DOTS: [[u32; DOTS_PER_ROW]; SAMPLES_PER_COLUMN] =
+    [[0x40, 0x04, 0x02, 0x01], [0x80, 0x20, 0x10, 0x08]];
+
+const BANDWIDTH_ROWS: usize = 4;
+const PACKET_ROWS: usize = 1;
+/// The smallest graphs, with two titles and a blank line.
+const MINIMUM_HEIGHT: usize = BANDWIDTH_ROWS + PACKET_ROWS + 3;
 
 #[derive(Clone, Copy)]
 pub(super) struct TrafficSample {
@@ -41,7 +54,7 @@ impl TrafficHistory {
         while self
             .samples
             .front()
-            .is_some_and(|(time, _)| second - time >= WINDOW_SECONDS as u64)
+            .is_some_and(|(time, _)| second - time >= HISTORY_SECONDS as u64)
         {
             self.samples.pop_front();
         }
@@ -67,12 +80,13 @@ impl TrafficHistory {
         }
     }
 
-    fn window(&self, elapsed: Duration) -> [Option<TrafficSample>; WINDOW_SECONDS] {
-        let mut window = [None; WINDOW_SECONDS];
+    /// The last `seconds`, oldest first.
+    fn window(&self, elapsed: Duration, seconds: usize) -> Vec<Option<TrafficSample>> {
+        let mut window = vec![None; seconds];
         for &(second, sample) in &self.samples {
-            let age = elapsed.as_secs().saturating_sub(second);
-            if age < WINDOW_SECONDS as u64 {
-                window[WINDOW_SECONDS - 1 - age as usize] = Some(sample);
+            let age = elapsed.as_secs().saturating_sub(second) as usize;
+            if age < seconds {
+                window[seconds - 1 - age] = Some(sample);
             }
         }
         window
@@ -84,25 +98,27 @@ pub(super) fn second_column(width: usize) -> usize {
     width.saturating_sub(COLUMN_GAP) / 2 + COLUMN_GAP
 }
 
-/// The directions share the width if each graph stays readable.
+/// The directions share the width if each graph stays readable. `spare` is the number of
+/// lines that the graphs can use beyond their smallest size.
 pub(super) fn lines(
     history: &Directional<TrafficHistory>,
     elapsed: Duration,
     width: usize,
+    spare: usize,
 ) -> Vec<Line<'static>> {
     const MINIMUM_WIDTH: usize = 30;
 
     let start = second_column(width);
     let half = start - COLUMN_GAP;
     if half >= MINIMUM_WIDTH {
-        let [left, right] =
-            Direction::BOTH.map(|direction| direction_lines(history, direction, elapsed, half));
+        let [left, right] = Direction::BOTH
+            .map(|direction| direction_lines(history, direction, elapsed, half, spare));
         return left
             .into_iter()
             .zip(right)
             .map(|(mut left, right)| {
                 if !left.spans.is_empty() {
-                    left.push_span(" ".repeat(start - left.width()));
+                    left.push_span(" ".repeat(start.saturating_sub(left.width())));
                 }
                 left.extend(right);
                 left
@@ -110,7 +126,7 @@ pub(super) fn lines(
             .collect();
     }
     Direction::BOTH
-        .map(|direction| direction_lines(history, direction, elapsed, width).to_vec())
+        .map(|direction| direction_lines(history, direction, elapsed, width, spare / 2))
         .join(&Line::default())
 }
 
@@ -119,25 +135,36 @@ fn direction_lines(
     direction: Direction,
     elapsed: Duration,
     width: usize,
-) -> [Line<'static>; 8] {
-    let window = history[direction].window(elapsed);
-    let [top, upper, lower, bottom] = bandwidth_plot(&window, width);
-    let title = |name, color| chart_title(format!("{name} {}", direction.label()), color, width);
+    spare: usize,
+) -> Vec<Line<'static>> {
+    let seconds = (width.saturating_sub(GUTTER) * SAMPLES_PER_COLUMN)
+        .clamp(SAMPLES_PER_COLUMN, HISTORY_SECONDS);
+    let window = history[direction].window(elapsed, seconds);
+    let packet_rows = PACKET_ROWS + spare / 4;
+    let bandwidth_rows = MINIMUM_HEIGHT + spare - 3 - packet_rows;
+    let title = |name, color| {
+        let title = format!("{name} {}", direction.label());
+        chart_title(title, seconds, color, width)
+    };
+    let values = |value: fn(TrafficSample) -> f64| -> Vec<_> {
+        window.iter().map(|sample| sample.map(value)).collect()
+    };
+    let bandwidth = values(|sample| sample.mbps * 1e6);
+    let packets = values(|sample| sample.packets as f64);
 
-    [
-        title("BANDWIDTH", theme::BANDWIDTH),
-        top,
-        upper,
-        lower,
-        bottom,
-        Line::default(),
-        title("PACKETS", theme::PACKETS),
-        packet_plot(&window, width),
-    ]
+    let mut lines = vec![title("BANDWIDTH", theme::BANDWIDTH)];
+    lines.extend(plot(&bandwidth, 1000.0, bandwidth_rows, theme::BANDWIDTH));
+    lines.extend([Line::default(), title("PACKETS", theme::PACKETS)]);
+    lines.extend(plot(&packets, 10.0, packet_rows, theme::PACKETS));
+    lines
 }
 
-fn chart_title(title: String, color: Color, width: usize) -> Line<'static> {
-    let period = "Last 60s";
+fn chart_title(title: String, seconds: usize, color: Color, width: usize) -> Line<'static> {
+    let period = match (seconds / 60, seconds % 60) {
+        (0, seconds) => format!("Last {seconds}s"),
+        (minutes, 0) => format!("Last {minutes}m"),
+        (minutes, seconds) => format!("Last {minutes}m {seconds:02}s"),
+    };
     let spacing = width.saturating_sub(title.len() + period.len());
     if spacing == 0 {
         return Line::from(title.fg(color).bold());
@@ -149,127 +176,61 @@ fn chart_title(title: String, color: Color, width: usize) -> Line<'static> {
     ])
 }
 
-fn columns(
-    window: &[Option<TrafficSample>],
-    width: usize,
-) -> impl Iterator<Item = &[Option<TrafficSample>]> {
-    let width = width.min(window.len());
-    (0..width).map(move |x| {
-        let start = x * window.len() / width;
-        let end = (x + 1) * window.len() / width;
-        &window[start..end]
-    })
-}
-
-fn bandwidth_plot(
-    window: &[Option<TrafficSample>],
-    width: usize,
-) -> [Line<'static>; BANDWIDTH_HEIGHT] {
-    let peak = window
+/// Fills the area below the values. A sample always has a dot, so only missing data is blank.
+fn plot(
+    values: &[Option<f64>],
+    minimum: f64,
+    rows: usize,
+    color: Color,
+) -> impl Iterator<Item = Line<'static>> {
+    let peak = values.iter().flatten().copied().fold(minimum, f64::max);
+    let ceiling = round_up(peak);
+    let dots = rows * DOTS_PER_ROW;
+    let levels: Vec<_> = values
         .iter()
-        .flatten()
-        .map(|sample| sample.mbps)
-        .fold(0.0, f64::max);
-    let ceiling = bandwidth_ceiling(peak);
-    let top_label = bandwidth_label(ceiling);
-    let label_width = top_label.len();
-    let plot_width = width.saturating_sub(label_width + 2).min(window.len());
-    let mut plot: [Vec<char>; BANDWIDTH_HEIGHT] = std::array::from_fn(|_| vec![' '; plot_width]);
-    let bottom = BANDWIDTH_HEIGHT - 1;
-    let mut previous_row: Option<usize> = None;
+        .map(|value| {
+            value.map_or(0, |value| {
+                ((value / ceiling * dots as f64).ceil() as usize).clamp(1, dots)
+            })
+        })
+        .collect();
 
-    for (x, bucket) in columns(window, plot_width).enumerate() {
-        let row = bucket
-            .iter()
-            .flatten()
-            .map(|sample| sample.mbps)
-            .reduce(f64::max)
-            .map(|mbps| {
-                let level = (mbps / ceiling * bottom as f64).round() as usize;
-                bottom.saturating_sub(level)
-            });
-
-        if let Some(row) = row {
-            plot[row][x] = '─';
-            if let Some(previous) = previous_row
-                && previous != row
-            {
-                let (upper, lower) = (previous.min(row), previous.max(row));
-                for line in &mut plot[upper + 1..lower] {
-                    line[x] = '│';
+    (0..rows).map(move |row| {
+        let below = (rows - 1 - row) * DOTS_PER_ROW;
+        let graph: String = levels
+            .chunks(SAMPLES_PER_COLUMN)
+            .map(|levels| {
+                let pattern: u32 = levels
+                    .iter()
+                    .zip(DOTS)
+                    .flat_map(|(level, dots)| dots.into_iter().take(level.saturating_sub(below)))
+                    .sum();
+                match pattern {
+                    0 => ' ',
+                    pattern => char::from_u32(0x2800 + pattern).unwrap_or(' '),
                 }
-                if row < previous {
-                    plot[previous][x] = '╯';
-                    plot[row][x] = '╭';
-                } else {
-                    plot[previous][x] = '╮';
-                    plot[row][x] = '╰';
-                }
-            }
-        }
-        previous_row = row;
-    }
-
-    std::array::from_fn(|row| {
+            })
+            .collect();
         let (label, axis) = match row {
-            0 => (top_label.as_str(), '┤'),
-            row if row == bottom => ("0", '┼'),
-            _ => ("", '│'),
+            0 => (units::axis_label(ceiling), '┤'),
+            row if row == rows - 1 => ("0".to_owned(), '┼'),
+            _ => (String::new(), '│'),
         };
-        let axis = format!("{label:>label_width$} {axis}");
         Line::from(vec![
-            axis.dim(),
-            plot[row].iter().collect::<String>().fg(theme::BANDWIDTH),
+            format!("{label:>LABEL_WIDTH$} {axis}").dim(),
+            graph.fg(color),
         ])
     })
 }
 
-fn bandwidth_ceiling(peak: f64) -> f64 {
-    if peak == 0.0 {
-        return 1.0;
-    }
-    let peak = peak.max(0.001);
-    let magnitude = 10_f64.powf(peak.log10().floor());
+/// Rounds a positive value up to 1, 2 or 5 times a power of ten.
+fn round_up(value: f64) -> f64 {
+    let magnitude = 10_f64.powf(value.log10().floor());
     [1.0, 2.0, 5.0, 10.0]
         .map(|factor| factor * magnitude)
         .into_iter()
-        .find(|ceiling| *ceiling >= peak)
-        .unwrap_or(peak)
-}
-
-fn bandwidth_label(ceiling: f64) -> String {
-    if ceiling >= 1000.0 {
-        format!("{:.0}G", ceiling / 1000.0)
-    } else if ceiling >= 1.0 {
-        format!("{ceiling:.0}M")
-    } else {
-        format!("{:.0}K", ceiling * 1000.0)
-    }
-}
-
-fn packet_plot(window: &[Option<TrafficSample>], width: usize) -> Line<'static> {
-    const BARS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
-    let peak = window
-        .iter()
-        .flatten()
-        .map(|sample| sample.packets)
-        .max()
-        .unwrap_or(1)
-        .max(1);
-    let bars: String = columns(window, width.saturating_sub(1))
-        .map(|bucket| {
-            let packets = bucket
-                .iter()
-                .flatten()
-                .map(|sample| sample.packets)
-                .max()
-                .unwrap_or(0);
-            let level = (u128::from(packets) * 8).div_ceil(u128::from(peak));
-            BARS[level as usize]
-        })
-        .collect();
-
-    Line::from(format!(" {bars}").fg(theme::PACKETS))
+        .find(|ceiling| *ceiling >= value)
+        .unwrap_or(value)
 }
 
 #[cfg(test)]
@@ -277,9 +238,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn retains_the_last_minute_of_interval_samples_and_preserves_gaps() {
+    fn retains_recent_samples_and_preserves_gaps() {
         let mut history = TrafficHistory::default();
-        for second in [1, 2, 61] {
+        for second in [1, 2, 601] {
             history.record(
                 Duration::from_secs(second),
                 Some(TrafficSample {
@@ -288,20 +249,47 @@ mod tests {
                 }),
             );
         }
-
-        let window = history.window(Duration::from_secs(61));
+        let window = history.window(Duration::from_secs(601), HISTORY_SECONDS);
         assert_eq!(history.samples.len(), 2);
         assert_eq!(window[0].unwrap().packets, 2);
-        assert_eq!(window[59].unwrap().packets, 61);
-        assert!(window[1..59].iter().all(Option::is_none));
+        assert_eq!(window[599].unwrap().packets, 601);
+        assert!(window[1..599].iter().all(Option::is_none));
+        // A narrow graph shows a shorter period.
+        let window = history.window(Duration::from_secs(601), 60);
+        assert_eq!((window.len(), window.iter().flatten().count()), (60, 1));
+    }
 
-        let history = Directional {
-            ingress: history,
-            egress: TrafficHistory::default(),
+    #[test]
+    fn fills_the_graph_from_the_bottom() {
+        let values = [None, None, Some(0.0), Some(50.0), Some(100.0), Some(100.0)];
+        let lines: Vec<_> = plot(&values, 10.0, 2, Color::Reset)
+            .map(|line| line.to_string())
+            .collect();
+        // Blank without data, one dot for zero, half of the height, and all of it.
+        assert_eq!(lines, [" 100 ┤  ⣿", "   0 ┼ ⣸⣿"]);
+    }
+
+    #[test]
+    fn spare_lines_and_columns_make_the_graphs_larger() {
+        let history = Directional::default();
+        let size = |width, spare| {
+            let lines = lines(&history, Duration::ZERO, width, spare);
+            (lines.len(), lines[0].to_string())
         };
-        let visible = direction_lines(&history, Direction::Ingress, Duration::from_secs(61), 20);
-        let packets = visible.last().unwrap().to_string();
-        assert!(packets.starts_with(" ▁"));
-        assert!(packets.ends_with('█'));
+        let (height, title) = size(80, 0);
+        assert_eq!(height, MINIMUM_HEIGHT);
+        assert!(title.starts_with("BANDWIDTH IN") && title.ends_with("Last 1m 04s"));
+        let (height, title) = size(200, 9);
+        assert_eq!(height, MINIMUM_HEIGHT + 9);
+        assert!(title.contains("Last 3m 04s"));
+        // Stacked in a narrow terminal.
+        assert_eq!(size(40, 6).0, 2 * MINIMUM_HEIGHT + 1 + 6);
+    }
+
+    #[test]
+    fn rounds_the_axis_up() {
+        for (value, expected) in [(10.0, 10.0), (11.0, 20.0), (209e6, 500e6), (1e9, 1e9)] {
+            assert_eq!(round_up(value), expected);
+        }
     }
 }
