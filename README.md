@@ -92,3 +92,7 @@ Run the tests with `cargo test`. Those that load the eBPF program need root and 
 - [x] Bidirectional traffic visibility
 - [ ] Passive monitoring of existing services
 - [ ] TCP and UDP diagnostic server and client for connectivity testing
+
+## License
+
+Skarn is distributed under the [GNU General Public License, version 2](LICENSE).
