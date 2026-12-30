@@ -7,7 +7,7 @@ use rtnetlink::{
     Error, Handle,
     packet_route::{
         address::AddressAttribute,
-        link::{LinkAttribute, LinkFlags, LinkXdp, XdpAttached},
+        link::{LinkAttribute, LinkFlags},
     },
 };
 
@@ -17,23 +17,9 @@ pub(crate) struct NetworkInterface {
     pub(crate) addresses: Option<Vec<(IpAddr, u8)>>,
     pub(crate) mtu: Option<u32>,
     pub(crate) is_up: bool,
-    pub(crate) xdp: Option<XdpMode>,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum XdpMode {
-    Native,
-    Generic,
-    Offload,
-    Detached,
-    Multiple,
 }
 
 impl NetworkInterface {
-    pub(crate) fn has_xdp(&self) -> bool {
-        !matches!(self.xdp, None | Some(XdpMode::Detached))
-    }
-
     pub(crate) async fn read(handle: &Handle, name: &str) -> Result<Self> {
         let link = handle
             .link()
@@ -63,25 +49,11 @@ impl NetworkInterface {
             addresses: read_addresses(handle, index).await.ok(),
             mtu: None,
             is_up: link.header.flags.contains(LinkFlags::Up),
-            xdp: None,
         };
 
         for attribute in link.attributes {
-            match attribute {
-                LinkAttribute::Mtu(mtu) => interface.mtu = Some(mtu),
-                LinkAttribute::Xdp(attributes) => {
-                    interface.xdp = attributes
-                        .into_iter()
-                        .find_map(|attribute| match attribute {
-                            LinkXdp::Attached(XdpAttached::Driver) => Some(XdpMode::Native),
-                            LinkXdp::Attached(XdpAttached::SocketBuffer) => Some(XdpMode::Generic),
-                            LinkXdp::Attached(XdpAttached::Hardware) => Some(XdpMode::Offload),
-                            LinkXdp::Attached(XdpAttached::None) => Some(XdpMode::Detached),
-                            LinkXdp::Attached(XdpAttached::Multiple) => Some(XdpMode::Multiple),
-                            _ => None,
-                        });
-                }
-                _ => {}
+            if let LinkAttribute::Mtu(mtu) = attribute {
+                interface.mtu = Some(mtu);
             }
         }
 

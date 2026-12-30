@@ -29,7 +29,7 @@ parse_ipv4(void *data, void *data_end, __u32 available, __u32 *transport_len) {
     return NULL;
 
   __u32 total_len = bpf_ntohs(iph->tot_len);
-  // The field cannot hold the size of a larger packet before its split.
+  // The field cannot hold the size of a packet over 64 KiB.
   if (total_len == 0 && available > IP_MAX_LENGTH)
     total_len = available;
 

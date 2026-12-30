@@ -36,7 +36,7 @@ pub(crate) fn collect_log() {
 
 pub(crate) fn load_error(error: libbpf_rs::Error) -> anyhow::Error {
     if error.kind() == ErrorKind::PermissionDenied && !Uid::effective().is_root() {
-        return anyhow!("Skarn needs root privileges to use XDP. Run it with sudo.");
+        return anyhow!("Skarn needs root privileges to load eBPF programs. Run it with sudo.");
     }
     let log = LOG
         .lock()
@@ -47,18 +47,12 @@ pub(crate) fn load_error(error: libbpf_rs::Error) -> anyhow::Error {
         "" => error,
         log => error.context(log.to_owned()),
     };
-    error.context("Failed to load the XDP program")
+    error.context("Failed to load the eBPF program")
 }
 
-/// The program stays attached until the link is dropped.
-pub(crate) fn attach_xdp(program: &ProgramMut, ifindex: u32) -> Result<Link> {
-    let ifindex = i32::try_from(ifindex).context("Invalid interface index")?;
-    Ok(program.attach_xdp(ifindex)?)
-}
-
-/// Runs a program on outgoing packets, after the ones that are already attached.
+/// Runs a program in the direction of its section, after the ones that are already attached.
 /// It stays attached until the link is dropped.
-pub(crate) fn attach_egress(program: &ProgramMut, ifindex: u32) -> Result<Link> {
+pub(crate) fn attach_tcx(program: &ProgramMut, ifindex: u32) -> Result<Link> {
     let ifindex = i32::try_from(ifindex).context("Invalid interface index")?;
     // libbpf-rs does not wrap TCX. The program outlives the call, and null options are valid.
     let link = unsafe {
@@ -72,7 +66,7 @@ pub(crate) fn attach_egress(program: &ProgramMut, ifindex: u32) -> Result<Link> 
         let error = io::Error::last_os_error();
         let release = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
         return Err(match kernel_version(&release) {
-            Some(version) if version < (6, 6) => anyhow!("it needs Linux 6.6 or later"),
+            Some(version) if version < (6, 6) => anyhow!("Skarn needs Linux 6.6 or later"),
             _ => error.into(),
         });
     };

@@ -22,7 +22,7 @@ struct capture_state {
 
 struct captured_packet {
   __u64 timestamp;
-  // An outgoing packet can still be larger than the MTU.
+  // A packet can be larger than the MTU, before a split or after a merge.
   __u32 length;
   __u32 captured;
   __u8 data[CAPTURE_BYTES];

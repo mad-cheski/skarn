@@ -117,7 +117,6 @@ fn unavailable() -> Quantity {
 
 pub(super) fn interface_lines(
     stats: Option<Directional<Snapshot>>,
-    directions: &[Direction],
     width: usize,
 ) -> Vec<Line<'static>> {
     let rates = |rate: fn(&Snapshot) -> TrafficRate| {
@@ -137,14 +136,12 @@ pub(super) fn interface_lines(
             Row::rates("Peak", rates(|stats| stats.peak)),
             Row::totals("Total", totals),
         ],
-        directions,
         width,
     )
 }
 
 pub(super) fn protocol_lines(
     stats: Option<Directional<Snapshot>>,
-    directions: &[Direction],
     width: usize,
 ) -> Vec<Line<'static>> {
     let row = |name: &'static str, protocol: fn(ProtocolRates) -> ProtocolRate| {
@@ -172,26 +169,21 @@ pub(super) fn protocol_lines(
         row("ICMP", |rates| rates.icmp),
         row("OTHER", |rates| rates.other),
     ];
-    table("PROTOCOL", &rows, directions, width)
+    table("PROTOCOL", &rows, width)
 }
 
 /// Shows one direction below the other if they do not fit side by side.
-pub(super) fn table(
-    title: &str,
-    rows: &[Row],
-    directions: &[Direction],
-    width: usize,
-) -> Vec<Line<'static>> {
+pub(super) fn table(title: &str, rows: &[Row], width: usize) -> Vec<Line<'static>> {
     // Aligned with the graphs, the second direction does not move when a number grows.
     for second_column in [charts::second_column(width), 0] {
-        let lines = side_by_side(title, rows, directions, second_column);
-        if directions.len() == 1 || lines.iter().all(|line| line.width() <= width) {
+        let lines = side_by_side(title, rows, &Direction::BOTH, second_column);
+        if lines.iter().all(|line| line.width() <= width) {
             return lines;
         }
     }
-    directions
-        .iter()
-        .flat_map(|&direction| side_by_side(title, rows, &[direction], 0))
+    Direction::BOTH
+        .into_iter()
+        .flat_map(|direction| side_by_side(title, rows, &[direction], 0))
         .collect()
 }
 

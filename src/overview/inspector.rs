@@ -13,7 +13,7 @@ use super::{
 };
 use crate::{
     metrics::{TrafficRate, calculate_rate},
-    monitor::{Direction, Directional, FlowKey, protocol_name},
+    monitor::{Directional, FlowKey, protocol_name},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,12 +95,7 @@ impl Inspector {
         self.status = Status::Tracked;
     }
 
-    pub(super) fn lines(
-        &self,
-        directions: &[Direction],
-        elapsed: Duration,
-        width: usize,
-    ) -> Vec<Line<'static>> {
+    pub(super) fn lines(&self, elapsed: Duration, width: usize) -> Vec<Line<'static>> {
         let FlowDetail { key, counters, .. } = self.flow;
         let tracked = self.status == Status::Tracked;
         let (state, state_color) = match self.status {
@@ -183,11 +178,10 @@ impl Inspector {
                 traffic::Row::totals("Total", Some(totals)),
                 traffic::Row::packet_size("Avg packet", totals),
             ],
-            directions,
             width,
         ));
         lines.push(Line::default());
-        lines.extend(charts::lines(&self.history, directions, elapsed, width));
+        lines.extend(charts::lines(&self.history, elapsed, width));
         lines
     }
 

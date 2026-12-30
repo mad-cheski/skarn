@@ -1,6 +1,6 @@
 # Skarn
 
-**`htop` for network traffic, powered by eBPF and XDP.**
+**`htop` for network traffic, powered by eBPF.**
 
 Skarn shows the traffic of a Linux network interface, live and in the terminal. It counts packets inside the kernel and reads only the totals, instead of copying every packet to userspace.
 
@@ -29,7 +29,7 @@ Skarn shows the traffic of a Linux network interface, live and in the terminal. 
 
 ## Usage
 
-Skarn needs Linux 5.18 or later with BTF, and root privileges. Outgoing traffic needs Linux 6.6 or later. To build it, you also need Rust, Clang, and the native dependencies of [`libbpf-rs`](https://github.com/libbpf/libbpf-rs).
+Skarn needs Linux 6.6 or later with BTF, and root privileges. To build it, you also need Rust, Clang, and the native dependencies of [`libbpf-rs`](https://github.com/libbpf/libbpf-rs).
 
 ```bash
 cargo build --release
@@ -50,13 +50,13 @@ Flows without packets for 30 seconds are hidden. Press `A` to show them.
 
 ## How it works
 
-An XDP program reads incoming packets and a TCX program reads outgoing ones. They count each packet, update its flow, and let it pass. Skarn reads those counters once per second to calculate the rates. Header capture is off until you ask for it, and it copies only packets of the selected flow.
+Two eBPF programs, attached with TCX, read the incoming and the outgoing packets. They count each packet, update its flow, and let it pass. Skarn reads those counters once per second to calculate the rates. Header capture is off until you ask for it, and it copies only packets of the selected flow.
 
 The kernel keeps up to 65,536 flows for each IP version and replaces the least recently used ones when it runs out of space. The interface totals are counted separately, so they stay correct.
 
-The kernel hands large outgoing packets to the network card, which splits them. Skarn counts the resulting packets, but a header capture shows each large packet once.
+To save work, the kernel merges incoming packets of a flow, and lets the network card split large outgoing ones. Skarn counts the packets on the wire, but a header capture shows each large packet once.
 
-**Current limits:** flows are not separated by VLAN.
+**Current limits:** flows are not separated by VLAN. The kernel removes the VLAN tag of an incoming packet before Skarn reads it, so byte counts and captures do not include it. The byte count of incoming tunnel traffic can be slightly low, because Skarn reads only the outer headers of merged packets.
 
 ## Development
 

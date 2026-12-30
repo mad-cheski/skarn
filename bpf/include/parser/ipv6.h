@@ -33,7 +33,7 @@ static __always_inline __u8 parse_ipv6(struct ipv6hdr *ip, void *data_end,
   __u8 protocol = ip->nexthdr;
   __u32 remaining = bpf_ntohs(ip->payload_len);
   available -= sizeof(*ip);
-  // The field cannot hold the size of a larger packet before its split.
+  // The field cannot hold the size of a packet over 64 KiB.
   if (remaining == 0 && available > IP_MAX_LENGTH)
     remaining = available;
   if (remaining > available)

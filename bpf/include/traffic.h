@@ -13,11 +13,11 @@ struct traffic_stats {
   __u64 bytes;
 };
 
-// A frame seen by a program. An outgoing one can hold several packets that the
-// network card will split.
+// A frame seen by a program. It can hold several packets of a flow: incoming ones
+// that the kernel merged, or outgoing ones that the network card will split.
 struct frame {
   void *data;
-  // Outgoing payload can continue in fragments after data_end.
+  // The payload can continue in fragments after data_end.
   void *data_end;
   __u32 length;
   enum direction direction;

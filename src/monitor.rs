@@ -86,8 +86,7 @@ impl<T> IndexMut<Direction> for Directional<T> {
     }
 }
 
-/// Counts traffic, tracks flows and captures headers. XDP reads incoming packets, and TCX
-/// reads outgoing ones.
+/// Counts traffic, tracks flows and captures headers.
 pub(crate) struct Monitor<'obj> {
     links: Vec<Link>,
     skel: default::DefaultSkel<'obj>,
@@ -106,15 +105,11 @@ impl<'obj> Monitor<'obj> {
         })
     }
 
-    pub(crate) fn attach_ingress(&mut self, ifindex: u32) -> Result<()> {
-        let link = bpf::attach_xdp(&self.skel.progs.default_xdp, ifindex)?;
-        self.links.push(link);
-        Ok(())
-    }
-
-    pub(crate) fn attach_egress(&mut self, ifindex: u32) -> Result<()> {
-        let link = bpf::attach_egress(&self.skel.progs.default_egress, ifindex)?;
-        self.links.push(link);
+    pub(crate) fn attach(&mut self, ifindex: u32) -> Result<()> {
+        let programs = &self.skel.progs;
+        for program in [&programs.default_ingress, &programs.default_egress] {
+            self.links.push(bpf::attach_tcx(program, ifindex)?);
+        }
         Ok(())
     }
 

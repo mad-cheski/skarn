@@ -473,7 +473,6 @@ pub(super) fn render(
     area: Rect,
     sample: Option<&FlowSample>,
     list: &mut FlowList,
-    directions: &[Direction],
 ) {
     let group = list.visible_group();
     let spans = if let Some(ip) = list.address {
@@ -540,12 +539,12 @@ pub(super) fn render(
         (true, 80..) => ([8, 9], false),
         _ => ([7, 8], false),
     };
-    let mut metrics: Vec<_> = directions
-        .iter()
+    let mut metrics: Vec<_> = Direction::BOTH
+        .into_iter()
         .zip(bandwidth_widths)
-        .map(|(&direction, width)| (Metric::Bandwidth(direction), width))
+        .map(|(direction, width)| (Metric::Bandwidth(direction), width))
         .collect();
-    if show_packets || directions.len() == 1 {
+    if show_packets {
         metrics.push((Metric::Packets, 8));
     }
     metrics.push((Metric::Share, 6));

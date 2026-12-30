@@ -87,7 +87,6 @@ pub(super) fn second_column(width: usize) -> usize {
 /// The directions share the width if each graph stays readable.
 pub(super) fn lines(
     history: &Directional<TrafficHistory>,
-    directions: &[Direction],
     elapsed: Duration,
     width: usize,
 ) -> Vec<Line<'static>> {
@@ -95,11 +94,9 @@ pub(super) fn lines(
 
     let start = second_column(width);
     let half = start - COLUMN_GAP;
-    if let &[left, right] = directions
-        && half >= MINIMUM_WIDTH
-    {
-        let left = direction_lines(history, left, elapsed, half);
-        let right = direction_lines(history, right, elapsed, half);
+    if half >= MINIMUM_WIDTH {
+        let [left, right] =
+            Direction::BOTH.map(|direction| direction_lines(history, direction, elapsed, half));
         return left
             .into_iter()
             .zip(right)
@@ -112,11 +109,9 @@ pub(super) fn lines(
             })
             .collect();
     }
-    let charts: Vec<_> = directions
-        .iter()
-        .map(|&direction| direction_lines(history, direction, elapsed, width).to_vec())
-        .collect();
-    charts.join(&Line::default())
+    Direction::BOTH
+        .map(|direction| direction_lines(history, direction, elapsed, width).to_vec())
+        .join(&Line::default())
 }
 
 fn direction_lines(
@@ -304,7 +299,7 @@ mod tests {
             ingress: history,
             egress: TrafficHistory::default(),
         };
-        let visible = lines(&history, &[Direction::Ingress], Duration::from_secs(61), 20);
+        let visible = direction_lines(&history, Direction::Ingress, Duration::from_secs(61), 20);
         let packets = visible.last().unwrap().to_string();
         assert!(packets.starts_with(" ▁"));
         assert!(packets.ends_with('█'));

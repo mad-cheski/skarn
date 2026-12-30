@@ -36,11 +36,7 @@ static __always_inline void capture_copy(void *ctx, struct capture_state *state,
     goto discard;
   captured = last + 1;
 
-  // The direction is a constant in each program, so only one call remains.
-  long result = frame->direction == EGRESS
-                    ? bpf_skb_load_bytes(ctx, 0, packet->data, captured)
-                    : bpf_xdp_load_bytes(ctx, 0, packet->data, captured);
-  if (result)
+  if (bpf_skb_load_bytes(ctx, 0, packet->data, captured))
     goto discard;
 
   packet->timestamp = bpf_ktime_get_ns();

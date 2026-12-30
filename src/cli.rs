@@ -4,7 +4,7 @@ use clap::{Parser, Subcommand};
 #[command(
     name = "skarn",
     version,
-    about = "Real-time network traffic analysis powered by eBPF and XDP"
+    about = "Real-time network traffic analysis powered by eBPF"
 )]
 pub(crate) struct Cli {
     #[command(subcommand)]

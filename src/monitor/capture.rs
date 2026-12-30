@@ -25,7 +25,7 @@ const RECORDS_PER_READ: usize = 8192;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Packet {
-    /// `CLOCK_MONOTONIC` time at which XDP received the packet.
+    /// `CLOCK_MONOTONIC` time at which the eBPF program saw the packet.
     pub(crate) timestamp: Duration,
     pub(crate) direction: Direction,
     /// Frame length, including the Ethernet header.
@@ -245,7 +245,7 @@ fn parse_record(record: &[u8]) -> Option<(FlowKey, Packet)> {
         Direction::Ingress => (destination, source),
         Direction::Egress => (source, destination),
     };
-    // IP cannot store the size of a packet over 64 KiB, which the card splits later.
+    // IP cannot store the size of a packet over 64 KiB, which exists only inside the kernel.
     let ip_bytes = match header.total {
         Some(total) => total,
         None => (length as usize).checked_sub(link_bytes)?,
@@ -634,7 +634,12 @@ mod tests {
                 repeat,
                 ..ProgramInput::default()
             };
-            monitor.skel.progs.default_xdp.test_run(input).map(|_| ())
+            monitor
+                .skel
+                .progs
+                .default_ingress
+                .test_run(input)
+                .map(|_| ())
         };
         let send = |flow, payload, repeat| send_frame(frame(flow, payload), repeat);
         let selected = flow(1001, 6);
@@ -694,7 +699,12 @@ mod tests {
                 data_in: Some(frame),
                 ..ProgramInput::default()
             };
-            monitor.skel.progs.default_xdp.test_run(input).map(|_| ())
+            monitor
+                .skel
+                .progs
+                .default_ingress
+                .test_run(input)
+                .map(|_| ())
         };
 
         let (v4, tcp, udp) = (flow(1001, 6), flow_v6(1001, 6), flow_v6(1001, 17));
@@ -751,7 +761,12 @@ mod tests {
                 data_in: Some(frame),
                 ..ProgramInput::default()
             };
-            monitor.skel.progs.default_xdp.test_run(input).map(|_| ())
+            monitor
+                .skel
+                .progs
+                .default_ingress
+                .test_run(input)
+                .map(|_| ())
         };
 
         let (v4, v6) = (flow(1001, 6), flow_v6(1001, 17));
@@ -808,7 +823,12 @@ mod tests {
                 data_in: Some(frame),
                 ..ProgramInput::default()
             };
-            monitor.skel.progs.default_xdp.test_run(input).map(|_| ())
+            monitor
+                .skel
+                .progs
+                .default_ingress
+                .test_run(input)
+                .map(|_| ())
         };
         let send = |frame: &[u8], fields: &[(usize, u32)]| -> Result<()> {
             let mut context = [0; CONTEXT_BYTES];
@@ -843,7 +863,7 @@ mod tests {
             send(&response, &[])?;
             // The card will split this packet in three.
             send(&response, &[(WIRE_LENGTH, 5000), (SEGMENTS, 3)])?;
-            send(&response, &[(WIRE_LENGTH, 5000), (SEGMENT_SIZE, 1500)])?;
+            send(&response, &[(WIRE_LENGTH, 5000), (SEGMENT_SIZE, 1000)])?;
 
             let (packets, missed) = capture.read()?;
             assert_eq!(missed, 0);
@@ -879,6 +899,48 @@ mod tests {
         );
         assert_eq!(stats.ingress.total.packets, 2);
         assert_eq!(stats.egress.total.packets, 14);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires root to load the BPF program"]
+    fn kernel_counts_every_packet_of_a_merged_one() -> Result<()> {
+        // Offsets in `struct __sk_buff`.
+        const CONTEXT_BYTES: usize = 192;
+        const SEGMENTS: usize = 164;
+        const SEGMENT_SIZE: usize = 176;
+
+        let mut object = MaybeUninit::uninit();
+        let monitor = Monitor::load(&mut object)?;
+        let mut reader = monitor.flow_reader()?;
+        let counter = monitor.traffic_counter()?;
+        let mut expected_bytes = 0;
+
+        for (key, frame) in [
+            (flow(1001, 6), frame(flow(1001, 6), 3000)),
+            (flow(1001, 17), frame(flow(1001, 17), 3000)),
+            (flow_v6(1001, 6), frame_v6(flow_v6(1001, 6), 16, 3000)),
+            (flow_v6(1001, 17), frame_v6(flow_v6(1001, 17), 0, 3000)),
+        ] {
+            for (offset, value) in [(SEGMENTS, 3u32), (SEGMENT_SIZE, 1000)] {
+                let mut context = [0; CONTEXT_BYTES];
+                context[offset..offset + 4].copy_from_slice(&value.to_ne_bytes());
+                let input = ProgramInput {
+                    context_in: Some(&mut context),
+                    data_in: Some(&frame),
+                    ..ProgramInput::default()
+                };
+                monitor.skel.progs.default_ingress.test_run(input)?;
+            }
+            // Three packets of 1000 bytes, so the merge removed the headers of two.
+            let headers = frame.len() - 3000;
+            let bytes = 2 * (frame.len() + 2 * headers) as u64;
+            let ingress = reader.read()?[&key].ingress;
+            assert_eq!((ingress.packets, ingress.bytes), (6, bytes));
+            expected_bytes += bytes;
+        }
+        let total = counter.read()?.ingress.total;
+        assert_eq!((total.packets, total.bytes), (24, expected_bytes));
         Ok(())
     }
 }

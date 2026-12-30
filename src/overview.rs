@@ -28,7 +28,7 @@ use ratatui::{
 };
 use tokio::runtime::Builder;
 
-use self::capture::{PacketLog, wrap};
+use self::capture::PacketLog;
 use self::charts::TrafficHistory;
 use self::flows::{ActivityLimits, FlowCollector, FlowList, FlowSample};
 use self::inspector::Inspector;
@@ -37,7 +37,7 @@ use crate::{
     monitor::{
         Capture, Direction, Directional, FlowCounters, FlowKey, InterfaceStats, Monitor, Packet,
     },
-    network::{NetworkInterface, XdpMode},
+    network::NetworkInterface,
     pcap,
 };
 
@@ -73,27 +73,17 @@ pub(crate) fn run(name: &str, flow_active_secs: u64, flow_idle_secs: u64) -> Res
     let mut flow_reader = monitor.flow_reader()?;
     let capture = monitor.capture()?;
     let started = Instant::now();
-    if let Err(error) = monitor.attach_ingress(index) {
-        ensure!(
-            !read_interface()?.has_xdp(),
-            "Another XDP program is already attached to {name}. Stop it before running Skarn."
-        );
-        return Err(error.context(format!("Failed to attach the XDP program to {name}")));
-    }
-    // Incoming traffic is still useful on a kernel that cannot show the rest.
-    let egress_error = monitor
-        .attach_egress(index)
-        .err()
-        .map(|error| error.to_string());
+    monitor
+        .attach(index)
+        .with_context(|| format!("Failed to attach the eBPF programs to {name}"))?;
     let interface = read_interface()?;
     ensure!(
         interface.index == index,
-        "Interface {name} changed during XDP attachment"
+        "Interface {name} changed during attachment"
     );
     let overview = Overview {
         started,
         interface: Some(interface),
-        egress_error,
         stats: Some(Directional::default()),
         history: Directional::default(),
         flows: Some(Rc::default()),
@@ -131,23 +121,12 @@ pub(crate) fn run(name: &str, flow_active_secs: u64, flow_idle_secs: u64) -> Res
 struct Overview {
     started: Instant,
     interface: Option<NetworkInterface>,
-    /// Why outgoing traffic is not visible.
-    egress_error: Option<String>,
     stats: Option<Directional<Snapshot>>,
     history: Directional<TrafficHistory>,
     flows: Option<Rc<FlowSample>>,
     flow_activity: ActivityLimits,
     inspector: Option<Inspector>,
     packets: Option<PacketLog>,
-}
-
-impl Overview {
-    fn directions(&self) -> &'static [Direction] {
-        match self.egress_error {
-            None => &Direction::BOTH,
-            Some(_) => &[Direction::Ingress],
-        }
-    }
 }
 
 /// The live data and, while paused, the frozen copy on the screen.
@@ -563,28 +542,17 @@ fn render(
     }
 
     let width = usize::from(area.width);
-    let directions = overview.directions();
     let mut header = header_lines(name, elapsed, width, nav.tab, paused);
     let mut footer = shortcut_lines(paused, width);
     let fields = if nav.help {
         Some(help_lines())
     } else if nav.tab == Tab::Overview {
         let mut fields = interface_lines(overview.interface.as_ref(), width);
-        if let Some(error) = &overview.egress_error {
-            fields.pop();
-            let notice = format!("Outgoing traffic is not visible: {error}");
-            fields.extend(
-                wrap(&notice, width)
-                    .into_iter()
-                    .map(|line| Line::from(line.fg(theme::WARNING))),
-            );
-            fields.push(Line::default());
-        }
-        fields.extend(traffic::interface_lines(overview.stats, directions, width));
+        fields.extend(traffic::interface_lines(overview.stats, width));
         fields.push(Line::default());
-        fields.extend(charts::lines(&overview.history, directions, elapsed, width));
+        fields.extend(charts::lines(&overview.history, elapsed, width));
         fields.push(Line::default());
-        fields.extend(traffic::protocol_lines(overview.stats, directions, width));
+        fields.extend(traffic::protocol_lines(overview.stats, width));
         Some(fields)
     } else if overview.packets.is_some() {
         None
@@ -592,7 +560,7 @@ fn render(
         overview
             .inspector
             .as_ref()
-            .map(|inspector| inspector.lines(directions, elapsed, width))
+            .map(|inspector| inspector.lines(elapsed, width))
     };
     // In a narrow terminal, Flows can use two lines for controls and three for a flow.
     let body_rows = fields.as_ref().map_or(6, |fields| {
@@ -625,13 +593,7 @@ fn render(
     let Some(mut fields) = fields else {
         match &overview.packets {
             Some(packets) => packets.render(frame, body, &mut nav.packet_scroll),
-            None => flows::render(
-                frame,
-                body,
-                overview.flows.as_deref(),
-                &mut nav.flows,
-                directions,
-            ),
+            None => flows::render(frame, body, overview.flows.as_deref(), &mut nav.flows),
         }
         return;
     };
@@ -703,7 +665,7 @@ fn help_lines() -> Vec<Line<'static>> {
         Line::from("OTHER is ARP and any protocol without a row.").dim(),
         Line::from("FLOWS counts entries included by the filter.").dim(),
         Line::from("REMOTE and LOCAL are the ends of a flow, seen from here.").dim(),
-        Line::from("A captured OUT packet can be split by the network card.").dim(),
+        Line::from("A captured packet can be larger than the MTU.").dim(),
         Line::from("A flow's peak and graphs start when it is opened.").dim(),
     ]
 }
@@ -771,23 +733,12 @@ fn interface_lines(interface: Option<&NetworkInterface>, width: usize) -> Vec<Li
     let mtu: Span = interface
         .and_then(|i| i.mtu)
         .map_or_else(|| UNAVAILABLE.into(), |mtu| mtu.to_string().into());
-    let xdp = match interface.and_then(|i| i.xdp) {
-        Some(XdpMode::Native) => "Native".fg(theme::GOOD),
-        // Works, but runs after the kernel has allocated the packet buffer.
-        Some(XdpMode::Generic) => "Generic".fg(theme::WARNING),
-        Some(XdpMode::Offload) => "Offload".fg(theme::GOOD),
-        Some(XdpMode::Detached) => "Detached".fg(theme::BAD),
-        Some(XdpMode::Multiple) => "Multiple".fg(theme::WARNING),
-        None => UNAVAILABLE.into(),
-    };
     let heading = Line::from(vec![
         theme::section("INTERFACE"),
         "  ".into(),
         state.clone(),
         "  MTU ".dim(),
         mtu.clone(),
-        "  XDP ".dim(),
-        xdp.clone(),
     ]);
     let mut lines = if heading.width() <= width {
         vec![heading]
@@ -797,7 +748,6 @@ fn interface_lines(interface: Option<&NetworkInterface>, width: usize) -> Vec<Li
             Line::from(theme::section("INTERFACE")),
             field("State", state),
             field("MTU", mtu),
-            field("XDP", xdp),
         ]
     };
 
@@ -862,12 +812,10 @@ mod tests {
             ]),
             mtu: Some(1500),
             is_up: true,
-            xdp: Some(XdpMode::Native),
         };
         let mut overview = Overview {
             started: Instant::now(),
             interface: Some(interface),
-            egress_error: None,
             stats: Some(Directional::default()),
             history: Directional::default(),
             flows: Some(Rc::default()),
@@ -937,7 +885,7 @@ mod tests {
 
         let second = terminal.backend().to_string();
         assert!(second.contains("eth0 | 00:00:01"));
-        assert!(second.contains("INTERFACE  UP  MTU 1500  XDP Native"));
+        assert!(second.contains("INTERFACE  UP  MTU 1500"));
         // An address moves to the next line when it does not fit.
         assert!(second.contains("Address    192.0.2.1/24  "));
         assert!(second.contains("           2001:db8:65a1:4f2a:8d3c:1f2e:9b7a:c4d1/64  "));
@@ -999,16 +947,6 @@ mod tests {
         assert!(dashboard.contains("OTHER"));
         assert!(dashboard.contains("[Overview]      Flows"));
         assert!(dashboard.contains("[Q] Quit  [P] Pause  [R] Reset stats  [?] Help"));
-
-        // Without egress, only the incoming side and the reason are shown.
-        overview.egress_error = Some("it needs Linux 6.6 or later".to_owned());
-        terminal.draw(|frame| render(frame, "eth0", Duration::ZERO, &overview, &mut nav, false))?;
-        let ingress_only = terminal.backend().to_string();
-        assert!(
-            ingress_only.contains("Outgoing traffic is not visible: it needs Linux 6.6 or later")
-        );
-        assert!(ingress_only.contains("8.00 Mbps") && !ingress_only.contains("0.50 Mbps"));
-        assert!(!ingress_only.contains("OUT"));
 
         nav.help = true;
         terminal.draw(|frame| {
@@ -1078,7 +1016,6 @@ mod tests {
         let overview = Overview {
             started,
             interface: None,
-            egress_error: None,
             stats: None,
             history: Directional::default(),
             flows,
@@ -1152,8 +1089,7 @@ mod tests {
 
     #[test]
     fn marks_metrics_unavailable_when_the_interface_is_unavailable() {
-        let [_, current, _, _, total] = &traffic::interface_lines(None, &Direction::BOTH, 64)[..]
-        else {
+        let [_, current, _, _, total] = &traffic::interface_lines(None, 64)[..] else {
             panic!("expected a header and four rows");
         };
         for (line, label) in [(current, "Current"), (total, "Total")] {
@@ -1186,7 +1122,6 @@ mod tests {
                     live: Overview {
                         started,
                         interface: None,
-                        egress_error: None,
                         stats: Some(Directional::default()),
                         history: Directional::default(),
                         flows: None,
