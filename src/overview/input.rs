@@ -7,7 +7,7 @@ pub(super) enum View {
     Help,
     Overview,
     FlowList,
-    /// The flow list while its filter is being typed.
+    /// The flow list, in either tab, while its filter is being typed.
     Filter,
     Inspector,
     Packets,
@@ -20,7 +20,8 @@ pub(super) enum Action {
     Pause,
     Reset,
     Help,
-    SwitchTab,
+    NextTab,
+    PreviousTab,
     Up,
     Down,
     Group,
@@ -71,7 +72,8 @@ pub(super) fn action(key: KeyEvent, view: View) -> Option<Action> {
         (KeyCode::Char('r'), _) => Action::Reset,
         (KeyCode::Char('?'), _) => Action::Help,
         (_, View::Help) => return None,
-        (KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right, _) => Action::SwitchTab,
+        (KeyCode::Tab | KeyCode::Right, _) => Action::NextTab,
+        (KeyCode::BackTab | KeyCode::Left, _) => Action::PreviousTab,
         (KeyCode::Char('g'), View::FlowList) => Action::Group,
         (KeyCode::Char('s'), View::FlowList) => Action::Sort,
         (KeyCode::Char('a'), View::FlowList) => Action::ToggleInactive,
@@ -99,6 +101,14 @@ mod tests {
         assert_eq!(press(s, View::Packets), Some(Action::Save));
         assert_eq!(press(s, View::Overview), None);
         assert_eq!(press(KeyCode::Tab, View::Help), None);
+        for (code, action) in [
+            (KeyCode::Tab, Action::NextTab),
+            (KeyCode::Right, Action::NextTab),
+            (KeyCode::BackTab, Action::PreviousTab),
+            (KeyCode::Left, Action::PreviousTab),
+        ] {
+            assert_eq!(press(code, View::Inspector), Some(action));
+        }
         assert_eq!(
             press(KeyCode::Char('G'), View::FlowList),
             Some(Action::Group)

@@ -1,5 +1,7 @@
 //! Decimal units, so small and large rates are both readable.
 
+use std::time::Duration;
+
 const RATE_UNITS: [&str; 5] = ["bps", "Kbps", "Mbps", "Gbps", "Tbps"];
 
 /// Returns a number with three significant digits and its unit.
@@ -30,6 +32,15 @@ pub(super) fn axis_label(value: f64) -> String {
         _ => (1.0, ""),
     };
     format!("{:.0}{suffix}", value / divisor)
+}
+
+pub(super) fn latency(latency: Duration) -> String {
+    let microseconds = latency.as_micros();
+    match microseconds {
+        0..1000 => format!("{microseconds} µs"),
+        1000..1_000_000 => format!("{:.1} ms", latency.as_secs_f64() * 1e3),
+        _ => format!("{:.2} s", latency.as_secs_f64()),
+    }
 }
 
 #[cfg(test)]

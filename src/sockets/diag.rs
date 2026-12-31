@@ -29,7 +29,7 @@ const ALIGNMENT: usize = 4;
 const AF_INET: u8 = 2;
 const AF_INET6: u8 = 10;
 const TCP: u8 = 6;
-const UDP: u8 = 17;
+pub(super) const UDP: u8 = 17;
 
 const HEADER_BYTES: usize = 16;
 const REQUEST_BYTES: usize = 56;
@@ -62,12 +62,14 @@ const TCP_STATES: [&str; 12] = [
     "SYN RECEIVED",
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Socket {
     /// A socket without a remote end has port 0 there.
     pub(super) flow: FlowKey,
     pub(super) inode: u32,
     pub(super) v6_only: bool,
+    /// Only for a TCP connection.
+    pub(super) metrics: Option<TcpMetrics>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,6 +125,7 @@ impl SocketDiag {
                 let mut request = [0; REQUEST_BYTES];
                 request[0] = family;
                 request[1] = protocol;
+                request[2] = 1 << (INET_DIAG_INFO - 1);
                 let states = !(1u32 << TCP_BOUND_INACTIVE);
                 request[4..8].copy_from_slice(&states.to_ne_bytes());
                 self.request(&request, NLM_F_DUMP, |message| {
@@ -268,6 +271,9 @@ fn parse_socket(message: &[u8], protocol: u8) -> Option<Socket> {
         },
         inode: u32::from_ne_bytes(field(message, INODE_OFFSET)?),
         v6_only: attribute(message, INET_DIAG_SKV6ONLY).is_some_and(|value| value != [0]),
+        metrics: (protocol == TCP)
+            .then(|| parse_metrics(attribute(message, INET_DIAG_INFO)?, None))
+            .flatten(),
     })
 }
 
@@ -353,6 +359,7 @@ mod tests {
                 },
                 inode: 77,
                 v6_only: false,
+                metrics: None,
             }
         );
         let v6_only = response(10, &[(1, &[0; 5]), (INET_DIAG_SKV6ONLY, &[1])]);

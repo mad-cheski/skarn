@@ -14,16 +14,19 @@ use super::{Activity, FlowList, FlowRow, FlowSample, Group, Label, Query, Sort};
 use crate::{
     metrics::{calculate_rate, percentage},
     monitor::{Direction, FlowKey, protocol_name},
-    overview::{UNAVAILABLE, capture::wrap, option_label, theme, units},
+    overview::{HIGH_LOSS, UNAVAILABLE, capture::wrap, option_label, theme, units},
     sockets::Process,
 };
 
 #[derive(Clone, Copy)]
 enum Metric {
     Process,
+    Clients,
     Count,
     Bandwidth(Direction),
     Packets,
+    Rtt,
+    Retransmitted,
     Share,
     ShareBar,
 }
@@ -33,7 +36,10 @@ impl Metric {
     fn title(self, sort: Sort) -> String {
         let (title, sorted) = match self {
             Self::Process => ("PROCESS", false),
+            Self::Clients => ("CLIENTS", false),
             Self::Count => ("FLOWS", false),
+            Self::Rtt => ("RTT", false),
+            Self::Retransmitted => ("RETRANS", false),
             Self::Bandwidth(direction) => (
                 direction.label(),
                 match direction {
@@ -51,7 +57,9 @@ impl Metric {
     fn width(self) -> u16 {
         match self {
             Self::Process => 16,
+            Self::Clients | Self::Retransmitted => 7,
             Self::Count => 5,
+            Self::Rtt => 8,
             Self::Bandwidth(_) => 9,
             Self::Packets => 8,
             Self::Share => 6,
@@ -63,19 +71,43 @@ impl Metric {
         match self {
             Self::Bandwidth(_) | Self::ShareBar => theme::BANDWIDTH,
             Self::Packets => theme::PACKETS,
-            Self::Process | Self::Count | Self::Share => Color::Reset,
+            Self::Process
+            | Self::Clients
+            | Self::Count
+            | Self::Rtt
+            | Self::Retransmitted
+            | Self::Share => Color::Reset,
         }
     }
 
     fn cell(self, row: &FlowRow, sample: &FlowSample) -> Line<'static> {
         let total = row.traffic.total();
         let share = percentage(total.bytes, sample.interval_bytes);
+        let service = row.service.as_ref();
+        let unavailable = || UNAVAILABLE.to_owned();
         let text = match self {
             Self::Process => {
                 let name = row.process.as_ref().map_or(UNAVAILABLE, Process::name);
                 return Line::raw(name.to_owned());
             }
+            Self::Clients => {
+                service.map_or_else(unavailable, |service| service.clients.to_string())
+            }
             Self::Count => row.count.to_string(),
+            Self::Rtt => service
+                .and_then(|service| service.rtt)
+                .map_or_else(unavailable, units::latency),
+            Self::Retransmitted => {
+                let Some(percentage) = service.and_then(|service| service.retransmitted) else {
+                    return Line::raw(UNAVAILABLE).right_aligned();
+                };
+                let text = Line::raw(format!("{percentage:.1}%")).right_aligned();
+                return if percentage > HIGH_LOSS {
+                    text.fg(theme::WARNING)
+                } else {
+                    text
+                };
+            }
             Self::Bandwidth(direction) => {
                 let rate = calculate_rate(row.traffic[direction], sample.elapsed);
                 let (number, unit) = units::bandwidth(rate.mbps);
@@ -102,16 +134,20 @@ const COMPACT_FLOW_WIDTH: u16 = 47;
 const ADDRESS_WIDTH: u16 = 39;
 /// The symbol of the state and a space.
 const STATE_WIDTH: u16 = 2;
+/// Enough for `TCP :8080 postgres (81234)`. The metrics of a service matter more than the end
+/// of a long process name.
+const SERVICE_WIDTH: u16 = 26;
 
 /// Returns the width of the label and the columns that fit beside it.
 fn columns(group: Group, sort: Sort, width: u16) -> Option<(u16, Vec<Metric>)> {
     let (minimum, comfortable) = match group {
         Group::Remote | Group::Local | Group::Process => (15, ADDRESS_WIDTH),
         Group::Flow => (25, COMPACT_FLOW_WIDTH),
+        Group::Service => (18, SERVICE_WIDTH),
     };
     // Every row is a single flow in the Flow group, so a count would always be 1.
     let mut metrics = match group {
-        Group::Remote | Group::Local | Group::Process => vec![Metric::Count],
+        Group::Remote | Group::Local | Group::Process | Group::Service => vec![Metric::Count],
         Group::Flow => vec![],
     };
     metrics.extend(Direction::BOTH.map(Metric::Bandwidth));
@@ -131,7 +167,18 @@ fn columns(group: Group, sort: Sort, width: u16) -> Option<(u16, Vec<Metric>)> {
     // In a narrow terminal, the column that explains the order comes first.
     let by_packets = sort == Sort::Packets && optional(Metric::Packets, minimum);
     let share_minimum = if by_packets { comfortable } else { minimum };
-    let share = optional(Metric::Share, share_minimum);
+    let is_service = matches!(group, Group::Service);
+    let clients = is_service && optional(Metric::Clients, minimum);
+    let rtt = is_service && optional(Metric::Rtt, minimum);
+    let retransmitted = is_service && optional(Metric::Retransmitted, minimum);
+    let share = optional(
+        Metric::Share,
+        if is_service {
+            comfortable
+        } else {
+            share_minimum
+        },
+    );
     // The other groups can have several processes in a row.
     if matches!(group, Group::Flow) && optional(Metric::Process, comfortable) {
         metrics.insert(0, Metric::Process);
@@ -139,6 +186,15 @@ fn columns(group: Group, sort: Sort, width: u16) -> Option<(u16, Vec<Metric>)> {
     let bar = share && optional(Metric::ShareBar, comfortable);
     if by_packets || optional(Metric::Packets, comfortable) {
         metrics.push(Metric::Packets);
+    }
+    if clients {
+        metrics.insert(0, Metric::Clients);
+    }
+    if rtt {
+        metrics.push(Metric::Rtt);
+    }
+    if retransmitted {
+        metrics.push(Metric::Retransmitted);
     }
     if share {
         metrics.push(Metric::Share);
@@ -162,6 +218,7 @@ fn control_lines(list: &FlowList, width: usize) -> Vec<Line<'static>> {
         let title = match group {
             Group::Local => "LOCAL",
             Group::Process => "PROCESS",
+            Group::Service => "SERVICE",
             _ => "REMOTE",
         };
         let mut spans = vec![
@@ -171,6 +228,8 @@ fn control_lines(list: &FlowList, width: usize) -> Vec<Line<'static>> {
         ];
         spans.extend(theme::shortcuts("[Esc] Back  ", dim));
         spans
+    } else if group == Group::Service {
+        Vec::new()
     } else {
         let mut spans = theme::shortcuts("[G] Group by  ", dim);
         for (index, label) in ["Remote", "Local", "Process", "Flow"]
@@ -275,6 +334,7 @@ pub(in crate::overview) fn render(
         Group::Local => "  LOCAL",
         Group::Process => "  PROCESS",
         Group::Flow => "  FLOW",
+        Group::Service => "  SERVICE",
     };
     let header = Row::new(
         std::iter::once(Line::raw(title)).chain(metrics.iter().map(|metric| {
@@ -311,7 +371,12 @@ pub(in crate::overview) fn render(
             height: 1,
             ..body
         };
-        let text = if sample.entries.is_empty() {
+        let is_service = group == Group::Service;
+        let text = if is_service && sample.services.is_empty() {
+            "No services found"
+        } else if is_service {
+            "No services match the filter"
+        } else if sample.entries.is_empty() {
             "No TCP or UDP flows yet"
         } else if !list.query.filter.is_empty() {
             "No flows match the filter"
@@ -372,6 +437,7 @@ fn label_text(label: Label, width: u16) -> Text<'static> {
     let width = usize::from(width);
     match label {
         Label::Address(_) | Label::Process(_) => shorten(&label.to_string(), width).into(),
+        Label::Service(service) => cut(&service.to_string(), width).into(),
         Label::Flow(FlowKey {
             local,
             remote,
@@ -405,6 +471,15 @@ fn endpoint(address: SocketAddr, width: usize, used: usize) -> String {
     format!("[{}]:{port}", shorten(&v6.ip().to_string(), width))
 }
 
+/// Replaces the end with an ellipsis if the text is too long.
+fn cut(text: &str, width: usize) -> String {
+    if text.chars().count() <= width {
+        return text.to_owned();
+    }
+    let kept = width.saturating_sub(1);
+    text.chars().take(kept).chain(['…']).collect()
+}
+
 /// Replaces the middle with an ellipsis if the text is too long.
 fn shorten(text: &str, width: usize) -> String {
     let characters: Vec<_> = text.chars().collect();
@@ -423,6 +498,7 @@ fn shorten(text: &str, width: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sockets::Service;
 
     #[test]
     fn shows_the_longest_flow_on_one_line_in_80_columns() {
@@ -503,6 +579,28 @@ mod tests {
             names(Group::Remote, Sort::Incoming, 100),
             Some((47, "FLOWS ▼IN OUT PPS SHARE ".into()))
         );
+        for (width, expected) in [
+            (43, None),
+            (46, Some((18, "FLOWS ▼IN OUT".into()))),
+            (60, Some((24, "CLIENTS FLOWS ▼IN OUT".into()))),
+            (80, Some((27, "CLIENTS FLOWS ▼IN OUT RTT RETRANS".into()))),
+        ] {
+            assert_eq!(names(Group::Service, Sort::Incoming, width), expected);
+        }
+        let (_, wide) = names(Group::Service, Sort::Incoming, 120).unwrap();
+        assert_eq!(wide, "CLIENTS FLOWS ▼IN OUT PPS RTT RETRANS SHARE ");
+    }
+
+    #[test]
+    fn keeps_the_port_and_name_of_a_long_service() {
+        let label = Label::Service(Service {
+            protocol: 6,
+            port: 8080,
+            process: Process::new(1234567, "docker-proxy"),
+        });
+        let text = |width| label_text(label, width).to_string();
+        assert_eq!(text(27), "TCP :8080 docker-proxy (12…");
+        assert_eq!(text(32), "TCP :8080 docker-proxy (1234567)");
     }
 
     #[test]

@@ -7,11 +7,11 @@ use ratatui::{
 };
 
 use super::{
-    UNAVAILABLE,
+    HIGH_LOSS, UNAVAILABLE,
     capture::wrap,
     charts::{self, TrafficHistory, TrafficSample},
     flows::{FlowDetail, FlowSample},
-    theme, traffic,
+    theme, traffic, units,
 };
 use crate::{
     metrics::{TrafficRate, calculate_rate, percentage},
@@ -289,22 +289,19 @@ impl Inspector {
 }
 
 fn metric_fields(metrics: &TcpMetrics) -> [(&'static str, Span<'static>); 4] {
-    /// Loss above this percentage usually slows a connection down.
-    const HIGH_LOSS: f64 = 1.0;
-
     let rtt = metrics.rtt.map_or_else(
         || UNAVAILABLE.to_owned(),
         |rtt| {
             format!(
                 "{} ± {}",
-                format_latency(rtt),
-                format_latency(metrics.rtt_variation)
+                units::latency(rtt),
+                units::latency(metrics.rtt_variation)
             )
         },
     );
     let minimum = metrics
         .minimum_rtt
-        .map_or_else(|| UNAVAILABLE.to_owned(), format_latency);
+        .map_or_else(|| UNAVAILABLE.to_owned(), units::latency);
     let loss = percentage(
         metrics.retransmitted.into(),
         metrics.data_segments_sent.into(),
@@ -347,15 +344,6 @@ fn field_lines<const N: usize>(
         }
     }
     lines
-}
-
-fn format_latency(latency: Duration) -> String {
-    let microseconds = latency.as_micros();
-    match microseconds {
-        0..1000 => format!("{microseconds} µs"),
-        1000..1_000_000 => format!("{:.1} ms", latency.as_secs_f64() * 1e3),
-        _ => format!("{:.2} s", latency.as_secs_f64()),
-    }
 }
 
 fn format_age(age: Duration) -> String {

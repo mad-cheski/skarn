@@ -18,6 +18,6 @@ fn main() -> Result<()> {
             interface,
             flow_active_secs,
             flow_idle_secs,
-        } => overview::run(&interface, flow_active_secs, flow_idle_secs),
+        } => overview::run(interface, flow_active_secs, flow_idle_secs),
     }
 }

@@ -15,8 +15,9 @@ pub(crate) struct Cli {
 pub(crate) enum Commands {
     /// Show live information about a network interface.
     Overview {
+        /// Interface to watch. By default, the one of the default route.
         #[arg(short, long)]
-        interface: String,
+        interface: Option<String>,
         /// Maximum age in seconds for an active flow.
         #[arg(long, default_value_t = 5)]
         flow_active_secs: u64,

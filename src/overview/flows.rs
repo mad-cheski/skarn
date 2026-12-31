@@ -1,3 +1,4 @@
+mod services;
 mod table;
 
 use std::{
@@ -14,13 +15,14 @@ use anyhow::{Context, Result, ensure};
 use nix::time::{ClockId, clock_gettime};
 use ratatui::style::Color;
 
+use self::services::{ServiceStats, ServiceTotals};
 pub(super) use self::table::render;
 use super::theme;
 use crate::{
     bpf::types::skarn_flow_stats,
     metrics::{TrafficRate, calculate_rate, counter_delta, percentage},
     monitor::{Direction, Directional, FlowCounters, FlowKey, TrafficStats, protocol_name},
-    sockets::{Process, SocketOwners},
+    sockets::{ConnectionHealth, Process, Service, SocketOwners},
 };
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -30,6 +32,8 @@ enum Group {
     Local,
     Process,
     Flow,
+    /// Has its own tab, so it is not in the cycle of the others.
+    Service,
 }
 
 impl Group {
@@ -39,6 +43,7 @@ impl Group {
             Self::Local => Self::Process,
             Self::Process => Self::Flow,
             Self::Flow => Self::Remote,
+            Self::Service => Self::Service,
         }
     }
 }
@@ -105,18 +110,31 @@ impl Query {
     }
 
     /// The row of the current group that includes the flow.
-    fn label(&self, entry: &FlowEntry) -> Label {
-        match self.group {
+    fn label(&self, entry: &FlowEntry) -> Option<Label> {
+        Some(match self.group {
             Group::Remote => Label::Address(entry.key.remote.ip()),
             Group::Local => Label::Address(entry.key.local.ip()),
             Group::Process => Label::Process(entry.process),
             Group::Flow => Label::Flow(entry.key),
-        }
+            Group::Service => Label::Service(entry.service?),
+        })
+    }
+
+    fn words(&self) -> Vec<String> {
+        self.filter
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .collect()
     }
 
     fn matches(&self, entry: &FlowEntry, words: &[String]) -> bool {
-        if !self.show_inactive && entry.activity == Activity::Inactive
-            || self.opened.is_some_and(|label| self.label(entry) != label)
+        let Some(label) = self.label(entry) else {
+            return false;
+        };
+        // A client that is connected still counts for a service, even if it sends nothing.
+        let connected = self.group == Group::Service && entry.health.is_some();
+        if !self.show_inactive && !connected && entry.activity == Activity::Inactive
+            || self.opened.is_some_and(|opened| label != opened)
         {
             return false;
         }
@@ -131,9 +149,19 @@ impl Query {
         let protocol = protocol_name(protocol);
         let process = entry.process.map(|process| process.to_string());
         let process = process.unwrap_or_default();
-        let text = format!("{protocol} {local} {remote} {process}").to_lowercase();
-        words.iter().all(|word| text.contains(word))
+        let mut text = format!("{protocol} {local} {remote} {process}");
+        if let Label::Service(service) = label {
+            // The server can have another name than the process of the connection.
+            text = format!("{text} {service}");
+        }
+        contains_all(&text, words)
     }
+}
+
+/// Whether the text has every word, which must be in lower case.
+fn contains_all(text: &str, words: &[String]) -> bool {
+    let text = text.to_lowercase();
+    words.iter().all(|word| text.contains(word))
 }
 
 #[derive(Clone, Copy)]
@@ -300,6 +328,8 @@ impl FlowCollector {
                     traffic,
                     activity: self.activity.classify(monotonic_now, current.last_seen),
                     process: self.processes.get(&key).map(|&(_, process)| process),
+                    service: self.owners.service(key),
+                    health: self.owners.health(key),
                 }
             })
             .collect();
@@ -315,6 +345,7 @@ impl FlowCollector {
             elapsed,
             interval_bytes,
             entries,
+            services: self.owners.services(),
             ..FlowSample::default()
         }))
     }
@@ -326,6 +357,8 @@ pub(super) struct FlowSample {
     elapsed: Duration,
     interval_bytes: u64,
     entries: Vec<FlowEntry>,
+    /// Also the ones without a flow.
+    services: Vec<Service>,
     /// The rows of the last query, which is repeated on every draw and key.
     rows: RefCell<Option<(Query, Rc<[FlowRow]>)>>,
 }
@@ -337,6 +370,9 @@ struct FlowEntry {
     activity: Activity,
     /// Nothing if no socket of this machine has the flow.
     process: Option<Process>,
+    service: Option<Service>,
+    /// Only while the TCP connection is open.
+    health: Option<ConnectionHealth>,
 }
 
 #[derive(Clone, Copy)]
@@ -357,6 +393,7 @@ enum Label {
     Address(IpAddr),
     Process(Option<Process>),
     Flow(FlowKey),
+    Service(Service),
 }
 
 impl fmt::Display for Label {
@@ -364,6 +401,7 @@ impl fmt::Display for Label {
         match self {
             Self::Address(ip) => ip.fmt(f),
             Self::Process(Some(process)) => process.fmt(f),
+            Self::Service(service) => service.fmt(f),
             Self::Process(None) => f.write_str("No local process"),
             Self::Flow(FlowKey {
                 local,
@@ -382,6 +420,31 @@ struct FlowRow {
     activity: Activity,
     /// Only for the row of a flow.
     process: Option<Process>,
+    /// Only for the row of a service.
+    service: Option<ServiceStats>,
+}
+
+impl FlowRow {
+    fn empty(label: Label) -> Self {
+        Self {
+            label,
+            count: 0,
+            traffic: Directional::default(),
+            activity: Activity::Inactive,
+            process: None,
+            service: None,
+        }
+    }
+
+    fn add(&mut self, entry: &FlowEntry) {
+        self.count += 1;
+        for direction in Direction::BOTH {
+            let (total, traffic) = (&mut self.traffic[direction], entry.traffic[direction]);
+            total.bytes = total.bytes.saturating_add(traffic.bytes);
+            total.packets = total.packets.saturating_add(traffic.packets);
+        }
+        self.activity = self.activity.max(entry.activity);
+    }
 }
 
 impl FlowSample {
@@ -417,11 +480,7 @@ impl FlowSample {
     }
 
     fn collect_rows(&self, query: &Query) -> Rc<[FlowRow]> {
-        let words: Vec<_> = query
-            .filter
-            .split_whitespace()
-            .map(str::to_lowercase)
-            .collect();
+        let words = query.words();
         let entries = self
             .entries
             .iter()
@@ -434,27 +493,40 @@ impl FlowSample {
                     traffic: entry.traffic,
                     activity: entry.activity,
                     process: entry.process,
+                    service: None,
                 })
                 .collect(),
+            Group::Service => {
+                let idle = self
+                    .services
+                    .iter()
+                    .copied()
+                    .filter(|service| contains_all(&service.to_string(), &words));
+                let mut services: HashMap<_, _> = idle
+                    .map(|service| (service, ServiceTotals::new(service)))
+                    .collect();
+                for entry in entries {
+                    if let Some(service) = entry.service {
+                        services
+                            .entry(service)
+                            .or_insert_with(|| ServiceTotals::new(service))
+                            .add(entry);
+                    }
+                }
+                services
+                    .into_values()
+                    .map(ServiceTotals::into_row)
+                    .collect()
+            }
             Group::Remote | Group::Local | Group::Process => {
                 let mut groups = HashMap::<Label, FlowRow>::new();
                 for entry in entries {
-                    let label = query.label(entry);
-                    let row = groups.entry(label).or_insert(FlowRow {
-                        label,
-                        count: 0,
-                        traffic: Directional::default(),
-                        activity: entry.activity,
-                        process: None,
-                    });
-                    row.count += 1;
-                    for direction in Direction::BOTH {
-                        let (total, traffic) =
-                            (&mut row.traffic[direction], entry.traffic[direction]);
-                        total.bytes = total.bytes.saturating_add(traffic.bytes);
-                        total.packets = total.packets.saturating_add(traffic.packets);
+                    if let Some(label) = query.label(entry) {
+                        groups
+                            .entry(label)
+                            .or_insert_with(|| FlowRow::empty(label))
+                            .add(entry);
                     }
-                    row.activity = row.activity.max(entry.activity);
                 }
                 groups.into_values().collect()
             }
@@ -476,7 +548,21 @@ pub(super) struct FlowList {
 }
 
 impl FlowList {
+    /// The list of the Services tab.
+    pub(super) fn services() -> Self {
+        Self {
+            query: Query {
+                group: Group::Service,
+                ..Query::default()
+            },
+            ..Self::default()
+        }
+    }
+
     pub(super) fn next_group(&mut self) {
+        if self.query.group == Group::Service {
+            return;
+        }
         self.query.group = self.query.group.next();
         self.query.opened = None;
         self.selected = None;
@@ -563,7 +649,7 @@ impl FlowList {
         };
         match rows[row].label {
             Label::Flow(key) => Some(key),
-            label @ (Label::Address(_) | Label::Process(_)) => {
+            label @ (Label::Address(_) | Label::Process(_) | Label::Service(_)) => {
                 self.query.opened = Some(label);
                 self.selected = None;
                 None

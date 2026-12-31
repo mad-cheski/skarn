@@ -2,6 +2,7 @@
 
 mod diag;
 mod process;
+mod service;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -16,9 +17,11 @@ use nix::ifaddrs::getifaddrs;
 
 pub(crate) use self::diag::{TcpInfo, TcpMetrics};
 pub(crate) use self::process::Process;
+pub(crate) use self::service::{ConnectionHealth, Service};
 use self::{
-    diag::{Socket, SocketDiag},
+    diag::{Socket, SocketDiag, UDP},
     process::ProcessFinder,
+    service::TemporaryPorts,
 };
 use crate::monitor::FlowKey;
 
@@ -34,6 +37,8 @@ pub(crate) struct SocketOwners {
     /// Sockets without a remote end: TCP listeners, and most UDP servers.
     bound: HashMap<(u8, SocketAddr), Process>,
     addresses: HashSet<IpAddr>,
+    health: HashMap<FlowKey, ConnectionHealth>,
+    temporary_ports: TemporaryPorts,
 }
 
 impl SocketOwners {
@@ -41,12 +46,19 @@ impl SocketOwners {
         sockets: &[Socket],
         processes: &HashMap<u32, Process>,
         addresses: HashSet<IpAddr>,
+        temporary_ports: TemporaryPorts,
     ) -> Self {
         let mut owners = Self {
             addresses,
+            temporary_ports,
             ..Self::default()
         };
         for socket in sockets {
+            if let Some(metrics) = &socket.metrics
+                && socket.flow.remote.port() != 0
+            {
+                owners.health.insert(socket.flow, metrics.into());
+            }
             let Some(&process) = processes.get(&socket.inode) else {
                 continue;
             };
@@ -70,11 +82,60 @@ impl SocketOwners {
     }
 
     #[cfg(test)]
+    pub(crate) fn listening(
+        bound: impl IntoIterator<Item = (u8, SocketAddr, Process)>,
+        health: impl IntoIterator<Item = (FlowKey, ConnectionHealth)>,
+    ) -> Self {
+        let bound = bound.into_iter();
+        Self {
+            bound: bound
+                .map(|(protocol, local, process)| ((protocol, local), process))
+                .collect(),
+            health: health.into_iter().collect(),
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn of(connected: impl IntoIterator<Item = (FlowKey, Process)>) -> Self {
         Self {
             connected: connected.into_iter().collect(),
             ..Self::default()
         }
+    }
+
+    /// Every service that other machines can use, even without traffic.
+    pub(crate) fn services(&self) -> Vec<Service> {
+        let services: HashSet<_> = self
+            .bound
+            .iter()
+            .filter(|((_, local), _)| !local.ip().is_loopback())
+            .filter_map(|(&(protocol, local), &process)| {
+                self.service_at(protocol, local.port(), process)
+            })
+            .collect();
+        services.into_iter().collect()
+    }
+
+    /// The service that receives the traffic of the flow. The process of an accepted
+    /// connection can be another one, such as a child of the server.
+    pub(crate) fn service(&self, flow: FlowKey) -> Option<Service> {
+        self.service_at(flow.protocol, flow.local.port(), self.bound(flow)?)
+    }
+
+    fn service_at(&self, protocol: u8, port: u16, process: Process) -> Option<Service> {
+        // A UDP client also waits for answers from any remote end, on a temporary port.
+        let is_client = protocol == UDP && self.temporary_ports.contains(port);
+        (!is_client).then_some(Service {
+            protocol,
+            port,
+            process,
+        })
+    }
+
+    /// Nothing without an open TCP connection of this machine.
+    pub(crate) fn health(&self, flow: FlowKey) -> Option<ConnectionHealth> {
+        self.health.get(&flow).copied()
     }
 
     /// The owner of the socket with both ends of the flow.
@@ -169,7 +230,12 @@ fn read_owners(diag: &mut SocketDiag, finder: &mut ProcessFinder) -> Result<Sock
             v4.or_else(|| address.as_sockaddr_in6().map(|v6| IpAddr::from(v6.ip())))
         })
         .collect();
-    Ok(SocketOwners::new(&sockets, processes, addresses))
+    Ok(SocketOwners::new(
+        &sockets,
+        processes,
+        addresses,
+        TemporaryPorts::read(),
+    ))
 }
 
 #[cfg(test)]
@@ -191,6 +257,7 @@ mod tests {
             flow: flow(local, remote, protocol),
             inode,
             v6_only: false,
+            metrics: None,
         }
     }
 
@@ -211,6 +278,7 @@ mod tests {
             ],
             &(1..=4).map(|inode| (inode, process(inode))).collect(),
             ["192.0.2.1".parse().unwrap(), "2001:db8::1".parse().unwrap()].into(),
+            TemporaryPorts::default(),
         );
         let connected = flow("192.0.2.1:443", "192.0.2.9:5000", 6);
         assert_eq!(owners.connected(connected), Some(process(1)));
@@ -229,6 +297,61 @@ mod tests {
             let found = owners.bound(flow(local, remote, protocol));
             assert_eq!(found, expected.map(process), "{local} {remote}");
         }
+    }
+
+    #[test]
+    fn lists_services_and_leaves_out_clients_and_local_ones() {
+        let process = |pid| Process::new(pid, "test");
+        let health = TcpMetrics {
+            rtt: Some(Duration::from_millis(3)),
+            rtt_variation: Duration::ZERO,
+            minimum_rtt: None,
+            retransmitted: 2,
+            data_segments_sent: 50,
+            congestion_window: 10,
+            segment_size: 1448,
+            algorithm: String::new(),
+        };
+        let mut accepted = socket("192.0.2.1:22", "192.0.2.9:5000", 6, 7);
+        accepted.metrics = Some(health);
+        let owners = SocketOwners::new(
+            &[
+                // The same service for each IP version.
+                socket("0.0.0.0:22", "0.0.0.0:0", 6, 1),
+                socket("[::]:22", "[::]:0", 6, 1),
+                socket("0.0.0.0:53", "0.0.0.0:0", 17, 2),
+                // A UDP client, but TCP can listen on any port.
+                socket("0.0.0.0:40000", "0.0.0.0:0", 17, 3),
+                socket("0.0.0.0:40000", "0.0.0.0:0", 6, 4),
+                socket("127.0.0.1:631", "0.0.0.0:0", 6, 5),
+                accepted,
+            ],
+            &(1..=7).map(|inode| (inode, process(inode))).collect(),
+            ["192.0.2.1".parse().unwrap()].into(),
+            TemporaryPorts::default(),
+        );
+        let service = |protocol, port, pid| Service {
+            protocol,
+            port,
+            process: process(pid),
+        };
+        let mut services = owners.services();
+        services.sort_unstable();
+        assert_eq!(
+            services,
+            [service(6, 22, 1), service(6, 40000, 4), service(17, 53, 2)]
+        );
+
+        // The connection belongs to a child of the server.
+        let ssh = flow("192.0.2.1:22", "192.0.2.9:5000", 6);
+        assert_eq!(owners.connected(ssh), Some(process(7)));
+        assert_eq!(owners.service(ssh), Some(service(6, 22, 1)));
+        let health = owners.health(ssh).unwrap();
+        assert_eq!((health.retransmitted, health.sent), (2, 50));
+        assert_eq!(health.rtt, Some(Duration::from_millis(3)));
+        let client = flow("192.0.2.1:40000", "192.0.2.9:53", 17);
+        assert_eq!(owners.service(client), None);
+        assert_eq!(owners.health(client), None);
     }
 
     #[test]
@@ -253,6 +376,17 @@ mod tests {
         };
         assert_eq!(owners.connected(datagrams), None);
         assert_eq!(owners.bound(datagrams).unwrap().pid(), pid);
+        let accepted = FlowKey {
+            local: connection.remote,
+            remote: connection.local,
+            protocol: 6,
+        };
+        let service = owners.service(accepted).unwrap();
+        assert_eq!(
+            (service.port, service.process.pid()),
+            (accepted.local.port(), pid)
+        );
+        assert!(owners.health(connection).unwrap().rtt.is_some());
 
         let info = diag.tcp_info(connection)?.unwrap();
         assert_eq!(info.state, "ESTABLISHED");
