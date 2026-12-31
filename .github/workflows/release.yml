@@ -1,0 +1,36 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check that the tag matches the version
+        run: grep --quiet --line-regexp "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - name: Install the dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends clang libelf-dev make pkg-config zlib1g-dev
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - run: cargo test --locked
+      - run: cargo build --locked --release
+      - name: Package the binary
+        run: |
+          name="skarn-$GITHUB_REF_NAME-x86_64-linux"
+          mkdir "$name"
+          cp target/release/skarn README.md LICENSE "$name"
+          strip "$name/skarn"
+          tar --create --gzip --file "$name.tar.gz" "$name"
+          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+      - name: Publish the release
+        run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes skarn-*.tar.gz skarn-*.tar.gz.sha256
+        env:
+          GH_TOKEN: ${{ github.token }}
