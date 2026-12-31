@@ -407,6 +407,23 @@ impl FlowFeed {
             .map(|cell| cell.symbol())
             .collect())
     }
+
+    /// The dim part of the row that contains the text.
+    fn dimmed(&mut self, text: &str) -> Result<String> {
+        let terminal = self.screen(80, 24)?;
+        let mut rows = terminal.backend().buffer().content().chunks(80);
+        let row = rows
+            .find(|row| {
+                let line: String = row.iter().map(|cell| cell.symbol()).collect();
+                line.contains(text)
+            })
+            .context("No row contains the text")?;
+        Ok(row
+            .iter()
+            .filter(|cell| cell.modifier.contains(ratatui::style::Modifier::DIM))
+            .map(|cell| cell.symbol())
+            .collect())
+    }
 }
 
 #[test]
@@ -1018,6 +1035,44 @@ fn lists_services_with_their_clients_and_health() -> Result<()> {
     assert_eq!(row("dnsmasq"), "○ UDP :53 dnsmasq (70) 0 0 0 bps 0 bps — —");
     assert!(screen.find("nginx").unwrap() < screen.find("sshd").unwrap());
     assert!(screen.find("sshd").unwrap() < screen.find("dnsmasq").unwrap());
+    Ok(())
+}
+
+/// A service without traffic only waits for clients, so its name must not look disabled.
+#[test]
+fn dims_only_the_metrics_of_a_quiet_service() -> Result<()> {
+    let mut feed = service_feed()?;
+    assert_eq!(feed.dimmed("nginx")?, "");
+    let metrics = feed.dimmed("sshd")?;
+    assert!(metrics.contains("0 bps") && metrics.contains('—'));
+    assert!(!metrics.contains("sshd") && !metrics.contains('○'));
+
+    // The highlight of a selected row has no gaps.
+    feed.display.enter(&mut feed.nav);
+    feed.display.arrow(&mut feed.nav, true);
+    assert!(feed.highlighted()?.contains("sshd"));
+    assert_eq!(feed.dimmed("sshd")?, "");
+    Ok(())
+}
+
+#[test]
+fn dims_the_whole_row_of_a_quiet_flow() -> Result<()> {
+    let mut feed = FlowFeed::new()?;
+    let packets = [(1001, 1, 30)];
+    feed.sample(1, &packets);
+    assert_eq!(feed.dimmed(":1001")?, "");
+
+    let time = Duration::from_secs(10);
+    let flows = feed.collector.sample(
+        Some(FlowFeed::counters(1, &packets)),
+        0,
+        feed.display.live.started + time,
+        time,
+    );
+    feed.display
+        .update(time, Some(Directional::default()), flows);
+    let row = feed.dimmed(":1001")?;
+    assert!(row.contains('◐') && row.contains(":1001") && row.contains("0 bps"));
     Ok(())
 }
 

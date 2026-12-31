@@ -412,16 +412,27 @@ fn table_row(
         };
         line.spans.splice(0..0, [state, " ".into()]);
     }
+    let quiet = |style: Style| {
+        if highlighted || row.activity == Activity::Active {
+            style
+        } else {
+            style.dim()
+        }
+    };
+    // A service is still available without traffic, so only its metrics are dim.
+    let label_style = match row.label {
+        Label::Service(_) => Style::new(),
+        Label::Address(_) | Label::Process(_) | Label::Flow(_) => quiet(Style::new()),
+    };
+    let label = Cell::from(label).style(label_style);
     let cells = metrics
         .iter()
-        .map(|metric| Cell::from(metric.cell(row, sample)).style(color(metric.color())));
-    let display = Row::new(std::iter::once(Cell::from(label)).chain(cells));
+        .map(|metric| Cell::from(metric.cell(row, sample)).style(quiet(color(metric.color()))));
+    let display = Row::new(std::iter::once(label).chain(cells));
     if highlighted {
         display.fg(theme::ACCENT).bold().reversed()
-    } else if row.activity == Activity::Active {
-        display
     } else {
-        display.dim()
+        display
     }
 }
 
